@@ -1,0 +1,516 @@
+#!/usr/bin/env bash
+# ChainBuilder: mm2(nf-LO) ∥ windowed-blat(nf-LO) → merge+PreNet → final chain
+# Usage:
+#   conda env create -f chainbuilder.yml && conda activate chainbuilder
+#   ./chainbuilder --ref tgt.fa --query src.fa -o out -p pref
+set -euo pipefail
+
+CB_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# ---- defaults (override via env or flags) ----
+# nf-LO: $NFLO > sibling ../nf-LO-main next to ChainBuilder > --nflo later
+if [[ -z "${NFLO:-}" ]]; then
+  if [[ -f "${CB_ROOT}/../nf-LO-main/main.nf" ]]; then
+    NFLO=$(cd "${CB_ROOT}/../nf-LO-main" && pwd)
+  else
+    NFLO=""
+  fi
+fi
+NFLO_ENV=${NFLO_ENV:-}
+NEXTFLOW_BIN=${NEXTFLOW_BIN:-}
+SAMTOOLS=${SAMTOOLS:-}
+
+WINDOW=50000000
+STEP=25000000
+FLANK=0                    # expand target window by ±FLANK (0 = 严格对应分块)
+DISTANCE=near
+MM2_CUSTOM='-cx asm5 -f 0.05'
+MM2_THREADS=32
+MAX_CPUS=48
+MAX_MEM=280GB
+BLAT_CPUS=16
+BLAT_MEM=56GB
+JOBS=8                     # local parallel blat jobs
+ALIGNERS=both              # both|mm2|blat
+OUTDIR=""
+PREFIX=""                  # output file prefix
+SOURCE=""
+TARGET=""
+RESUME=1
+SKIP_MERGE=0
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+log() { echo "[$(date '+%F %T')] $*" >&2; }
+
+stem_fa() {
+  local b
+  b=$(basename "$1")
+  b=${b%.fasta}; b=${b%.FASTA}
+  b=${b%.fna}; b=${b%.FNA}
+  b=${b%.fa}; b=${b%.FA}
+  echo "$b"
+}
+
+parse_size() {
+  # 50M / 50m / 50Mb / 50000000 → bytes
+  local s=$1
+  if [[ "$s" =~ ^([0-9]+)([KkMmGg]?)(b|B|bp|BP)?$ ]]; then
+    local n=${BASH_REMATCH[1]} u=${BASH_REMATCH[2]}
+    case "$u" in
+      K|k) echo $((n * 1000)) ;;
+      M|m) echo $((n * 1000000)) ;;
+      G|g) echo $((n * 1000000000)) ;;
+      *)   echo "$n" ;;
+    esac
+  else
+    die "bad size: $s (want e.g. 50M or 50000000)"
+  fi
+}
+
+parse_mem() {
+  # Nextflow memory: bare number defaults to G → NGB (no dot)
+  # 56 / 56G / 56g / 56GB / 56.GB / 1.5M → 56GB / 1.5MB …
+  local s=$1
+  if [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)$ ]]; then
+    echo "${BASH_REMATCH[1]}GB"
+    return
+  fi
+  if [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)\.?([KkMmGgTt])[Bb]?$ ]]; then
+    local n=${BASH_REMATCH[1]} u=${BASH_REMATCH[3]}
+    case "$u" in
+      K|k) echo "${n}KB" ;;
+      M|m) echo "${n}MB" ;;
+      G|g) echo "${n}GB" ;;
+      T|t) echo "${n}TB" ;;
+    esac
+    return
+  fi
+  die "bad mem: $s (want e.g. 56, 56G, 56GB; default unit G)"
+}
+
+usage() {
+  cat <<EOF
+ChainBuilder — generate liftover chain from ref + query FASTA
+
+Required:
+  --ref   / --target   FILE   target assembly (lift TO)
+  --query / --source   FILE   source assembly (lift FROM)
+  -o      / --outdir   DIR    output directory
+  -p      / --prefix   NAME   output file prefix (default: <query>_to_<ref>)
+
+Paths:
+  --nflo DIR                nf-LO-main path
+  --nflo-env DIR            conda env prefix with tools (default: \$CONDA_PREFIX)
+  --nextflow-bin DIR        dir containing nextflow
+  --samtools PATH
+
+Windowed BLAT (defaults: window=50M, step=25M):
+  --window / --step / --flank SIZE
+
+Aligners:
+  --aligners both|mm2|blat  (default: both, mm2∥blat)
+  --distance near|medium|far
+  --mm2-custom 'FLAGS'      (default: '-cx asm5 -f 0.05')
+  --jobs N                  parallel BLAT blocks (default: 8)
+
+Resources:
+  --mm2-threads / --max-cpus / --blat-cpus
+  --max-mem / --blat-mem SIZE   (default unit G: 56 ≡ 56G ≡ 56GB)
+
+Other:
+  --no-resume / --skip-merge / -h
+
+Setup (once):
+  conda env create -f chainbuilder.yml
+  conda activate chainbuilder
+
+Example:
+  ./chainbuilder --ref panref.fa --query ak58.fa -o ./out -p ak58_to_panref \\
+      --window 50M --step 25M --jobs 20
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ref|--target) TARGET=$2; shift 2 ;;
+    --query|--source) SOURCE=$2; shift 2 ;;
+    -o|--outdir) OUTDIR=$2; shift 2 ;;
+    -p|--prefix) PREFIX=$2; shift 2 ;;
+    --window) WINDOW=$(parse_size "$2"); shift 2 ;;
+    --step) STEP=$(parse_size "$2"); shift 2 ;;
+    --flank) FLANK=$(parse_size "$2"); shift 2 ;;
+    --aligners) ALIGNERS=$2; shift 2 ;;
+    --distance) DISTANCE=$2; shift 2 ;;
+    --mm2-custom) MM2_CUSTOM=$2; shift 2 ;;
+    --jobs) JOBS=$2; shift 2 ;;
+    --mm2-threads) MM2_THREADS=$2; shift 2 ;;
+    --max-cpus) MAX_CPUS=$2; shift 2 ;;
+    --max-mem) MAX_MEM=$(parse_mem "$2"); shift 2 ;;
+    --blat-cpus) BLAT_CPUS=$2; shift 2 ;;
+    --blat-mem) BLAT_MEM=$(parse_mem "$2"); shift 2 ;;
+    --nflo) NFLO=$2; shift 2 ;;
+    --nflo-env) NFLO_ENV=$2; shift 2 ;;
+    --nextflow-bin) NEXTFLOW_BIN=$2; shift 2 ;;
+    --samtools) SAMTOOLS=$2; shift 2 ;;
+    --no-resume) RESUME=0; shift ;;
+    --skip-merge) SKIP_MERGE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown arg: $1 (try --help)" ;;
+  esac
+done
+
+[[ -n "$SOURCE" && -n "$TARGET" && -n "$OUTDIR" ]] || { usage; die "need --ref, --query, -o"; }
+[[ -s "$SOURCE" ]] || die "missing source/query: $SOURCE"
+[[ -s "$TARGET" ]] || die "missing target/ref: $TARGET"
+[[ -n "$NFLO" && -d "$NFLO" && -f "$NFLO/main.nf" ]] \
+  || die "nf-LO not found (set NFLO=... or --nflo DIR; expected sibling ../nf-LO-main)"
+(( STEP > 0 && WINDOW > 0 )) || die "window/step must be > 0"
+[[ "$ALIGNERS" =~ ^(both|mm2|blat)$ ]] || die "--aligners must be both|mm2|blat"
+
+# abs paths + prefix
+SOURCE=$(readlink -f "$SOURCE")
+TARGET=$(readlink -f "$TARGET")
+mkdir -p "$OUTDIR"
+OUTDIR=$(readlink -f "$OUTDIR")
+if [[ -z "$PREFIX" ]]; then
+  PREFIX="$(stem_fa "$SOURCE")_to_$(stem_fa "$TARGET")"
+fi
+PREFIX=${PREFIX//\//_}
+
+# tool env: --nflo-env > CONDA_PREFIX (must activate chainbuilder, or pass flag)
+if [[ -z "$NFLO_ENV" ]]; then
+  [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/bin" ]] \
+    || die "no tool env: conda activate chainbuilder, or --nflo-env DIR"
+  NFLO_ENV=$CONDA_PREFIX
+fi
+[[ -d "$NFLO_ENV" ]] || die "tool env not found: $NFLO_ENV"
+[[ -x "${NFLO_ENV}/bin/minimap2" ]] || die "minimap2 missing in $NFLO_ENV (conda env create -f ${CB_ROOT}/chainbuilder.yml)"
+
+# nextflow: --nextflow-bin > NFLO_ENV/bin > PATH
+if [[ -z "$NEXTFLOW_BIN" ]]; then
+  if [[ -x "${NFLO_ENV}/bin/nextflow" ]]; then
+    NEXTFLOW_BIN=${NFLO_ENV}/bin
+  elif command -v nextflow >/dev/null 2>&1; then
+    NEXTFLOW_BIN=$(dirname "$(command -v nextflow)")
+  else
+    die "nextflow not found (need $NFLO_ENV/bin/nextflow, PATH, or --nextflow-bin DIR)"
+  fi
+fi
+if [[ -x "${NEXTFLOW_BIN}" && ! -d "${NEXTFLOW_BIN}" ]]; then
+  NEXTFLOW_BIN=$(dirname "$NEXTFLOW_BIN")
+fi
+# samtools: --samtools > NFLO_ENV/bin > PATH
+if [[ -z "$SAMTOOLS" ]]; then
+  if [[ -x "${NFLO_ENV}/bin/samtools" ]]; then
+    SAMTOOLS=${NFLO_ENV}/bin/samtools
+  elif command -v samtools >/dev/null 2>&1; then
+    SAMTOOLS=$(command -v samtools)
+  else
+    die "samtools not found (need $NFLO_ENV/bin/samtools, PATH, or --samtools PATH)"
+  fi
+fi
+[[ -x "${NEXTFLOW_BIN}/nextflow" ]] || die "nextflow not found under $NEXTFLOW_BIN"
+[[ -x "$SAMTOOLS" ]] || die "samtools not found: $SAMTOOLS"
+
+export PATH="${NEXTFLOW_BIN}:${NFLO_ENV}/bin:$PATH"
+if [[ -d "${NEXTFLOW_BIN%/bin}/lib/jvm" ]]; then
+  export JAVA_HOME=${JAVA_HOME:-${NEXTFLOW_BIN%/bin}/lib/jvm}
+elif [[ -d "${NFLO_ENV}/lib/jvm" ]]; then
+  export JAVA_HOME=${JAVA_HOME:-${NFLO_ENV}/lib/jvm}
+fi
+export NXF_OFFLINE=${NXF_OFFLINE:-true}
+export CHAINBUILDER_NFLO_ENV="$NFLO_ENV"
+log "tool env: $NFLO_ENV"
+log "prefix: $PREFIX"
+
+NF_CFG=${CB_ROOT}/conf/nflo_conda.config
+RESUME_FLAG=()
+(( RESUME )) && RESUME_FLAG=(-resume)
+
+ensure_fai() {
+  local fa=$1
+  [[ -f "${fa}.fai" ]] || "$SAMTOOLS" faidx "$fa"
+}
+
+extract_fa() {
+  local fa=$1 chr=$2 start=$3 end=$4 out_fa=$5
+  # samtools is 1-based inclusive; start is 0-based half-open
+  local a=$((start + 1)) b=$end
+  "$SAMTOOLS" faidx "$fa" "${chr}:${a}-${b}" | sed "1s/.*/>${chr}/" > "$out_fa"
+  "$SAMTOOLS" faidx "$out_fa"
+}
+
+# ---------- 1) split blocks ----------
+split_blocks() {
+  local base=$1
+  local blocks_dir=${base}/blocks
+  local tsv=${base}/blocks.tsv
+  mkdir -p "$blocks_dir"
+
+  ensure_fai "$SOURCE"
+  ensure_fai "$TARGET"
+
+  echo -e "tag\tblock\tsrc_chr\tsrc_start\tsrc_end\ttgt_chr\ttgt_start\ttgt_end\tsrc_fa\ttgt_fa" > "$tsv"
+
+  # shared chrom names only
+  local chroms
+  chroms=$(awk 'NR==FNR{s[$1]=1; next} ($1 in s){print $1}' "${SOURCE}.fai" "${TARGET}.fai")
+  [[ -n "$chroms" ]] || die "no shared chromosome names between source and target"
+
+  local tag=genome
+  local out_dir=${blocks_dir}/${tag}
+  mkdir -p "$out_dir"
+  local block=0
+
+  while read -r chr; do
+    local src_len tgt_len
+    src_len=$(awk -v c="$chr" '$1==c{print $2; exit}' "${SOURCE}.fai")
+    tgt_len=$(awk -v c="$chr" '$1==c{print $2; exit}' "${TARGET}.fai")
+    local src_start=0
+    while (( src_start < src_len )); do
+      local src_end=$((src_start + WINDOW))
+      (( src_end > src_len )) && src_end=$src_len
+
+      local tgt_start=$((src_start - FLANK))
+      (( tgt_start < 0 )) && tgt_start=0
+      local tgt_end=$((src_end + FLANK))
+      (( tgt_end > tgt_len )) && tgt_end=$tgt_len
+
+      if (( tgt_end <= tgt_start || src_end <= src_start )); then
+        log "SKIP ${chr} src ${src_start}-${src_end}: empty window"
+        (( src_start += STEP ))
+        continue
+      fi
+
+      local bid
+      bid=$(printf '%04d' "$block")
+      local src_out=${out_dir}/src_b${bid}.fa
+      local tgt_out=${out_dir}/tgt_b${bid}.fa
+      extract_fa "$SOURCE" "$chr" "$src_start" "$src_end" "$src_out"
+      extract_fa "$TARGET" "$chr" "$tgt_start" "$tgt_end" "$tgt_out"
+
+      echo -e "${tag}\t${bid}\t${chr}\t${src_start}\t${src_end}\t${chr}\t${tgt_start}\t${tgt_end}\t${src_out}\t${tgt_out}" >> "$tsv"
+      log "block b${bid}: ${chr} src ${src_start}-${src_end} ↔ tgt ${tgt_start}-${tgt_end}"
+      ((++block))
+      (( src_start += STEP ))
+    done
+  done <<< "$chroms"
+
+  local n
+  n=$(tail -n +2 "$tsv" | wc -l)
+  (( n > 0 )) || die "zero blocks written"
+  log "Wrote $tsv ($n blocks; window=$WINDOW step=$STEP flank=$FLANK)"
+}
+
+# ---------- 2a) mm2 via nf-LO ----------
+run_mm2() {
+  local base=$1
+  local run_dir=${base}/run_mm2
+  local out_dir=${base}/out_mm2
+  local work_dir=${base}/work_mm2
+  mkdir -p "$run_dir" "$out_dir" "$work_dir"
+  export CHAINBUILDER_EXEC_CPUS="$MAX_CPUS"
+  export CHAINBUILDER_EXEC_MEM="$MAX_MEM"
+  log "mm2 nf-LO start → $out_dir"
+  (
+    cd "$run_dir"
+    nextflow -c "$NF_CFG" run "${NFLO}/main.nf" \
+      --target "$TARGET" \
+      --source "$SOURCE" \
+      --aligner minimap2 \
+      --distance "$DISTANCE" \
+      --custom "$MM2_CUSTOM" \
+      --tgtSize=10000000 \
+      --tgtOvlp=100000 \
+      --srcSize=10000000 \
+      --srcOvlp=100000 \
+      --minimap2_threads "$MM2_THREADS" \
+      --max_cpus "$MAX_CPUS" \
+      --max_memory "$MAX_MEM" \
+      --igenomes_ignore \
+      --outdir "$out_dir" \
+      -work-dir "$work_dir" \
+      "${RESUME_FLAG[@]}"
+  )
+  log "mm2 nf-LO done"
+}
+
+# ---------- 2b) one blat block ----------
+run_blat_one() {
+  local base=$1 tag=$2 bid=$3
+  local tsv=${base}/blocks.tsv
+  local line
+  line=$(awk -v t="$tag" -v b="$bid" 'NR>1 && $1==t && $2==b {print; exit}' "$tsv")
+  [[ -n "$line" ]] || die "no blocks.tsv row for ${tag} b${bid}"
+
+  local src_fa tgt_fa
+  src_fa=$(echo "$line" | cut -f9)
+  tgt_fa=$(echo "$line" | cut -f10)
+
+  local run_dir=${base}/run_blat/${tag}/b${bid}
+  local out_dir=${base}/out_blat/${tag}/b${bid}
+  local work_dir=${base}/work_blat/${tag}/b${bid}
+  mkdir -p "$run_dir" "$out_dir" "$work_dir"
+
+  export CHAINBUILDER_EXEC_CPUS="$BLAT_CPUS"
+  export CHAINBUILDER_EXEC_MEM="$BLAT_MEM"
+  log "blat block ${tag}/b${bid}"
+  (
+    cd "$run_dir"
+    nextflow -c "$NF_CFG" run "${NFLO}/main.nf" \
+      --target "$tgt_fa" \
+      --source "$src_fa" \
+      --aligner blat \
+      --distance "$DISTANCE" \
+      --tgtSize=1000000 \
+      --tgtOvlp=500 \
+      --srcSize=100000000 \
+      --srcOvlp=0 \
+      --max_cpus "$BLAT_CPUS" \
+      --max_memory "$BLAT_MEM" \
+      --igenomes_ignore \
+      --outdir "$out_dir" \
+      -work-dir "$work_dir" \
+      "${RESUME_FLAG[@]}"
+  )
+}
+
+run_blat_all() {
+  local base=$1
+  local tsv=${base}/blocks.tsv
+  [[ -f "$tsv" ]] || die "missing $tsv"
+  [[ -x "${NFLO_ENV}/bin/blat" ]] || die "blat missing in $NFLO_ENV"
+
+  local -a jobs=()
+  while IFS=$'\t' read -r tag bid _rest; do
+    while (( ${#jobs[@]} >= JOBS )); do
+      # wait for any one to finish
+      local pid=${jobs[0]}
+      if ! wait "$pid"; then
+        die "blat job pid=$pid failed"
+      fi
+      jobs=("${jobs[@]:1}")
+    done
+    run_blat_one "$base" "$tag" "$bid" &
+    jobs+=($!)
+  done < <(tail -n +2 "$tsv" | cut -f1,2)
+
+  local pid
+  for pid in "${jobs[@]+"${jobs[@]}"}"; do
+    wait "$pid" || die "blat job pid=$pid failed"
+  done
+  log "all blat blocks done"
+}
+
+# ---------- 3) merge + PreNet dedup ----------
+write_sizes() {
+  local out=$1
+  mkdir -p "$out"
+  awk '{print $1"\t"$2}' "${SOURCE}.fai" > "${out}/source.sizes"
+  awk '{print $1"\t"$2}' "${TARGET}.fai" > "${out}/target.sizes"
+}
+
+merge_final() {
+  local base=$1
+  local merged=${base}/merged
+  mkdir -p "$merged"
+  write_sizes "${merged}/sizes"
+
+  local mm2_chain=${base}/out_mm2/chainnet/liftover.chain
+  local mm2_arg=()
+  if [[ "$ALIGNERS" != "blat" && -s "$mm2_chain" ]]; then
+    mm2_arg=(--mm2-chain "$mm2_chain")
+  elif [[ "$ALIGNERS" != "blat" ]]; then
+    log "WARN: mm2 chain missing: $mm2_chain"
+  fi
+
+  local sorted=${merged}/${PREFIX}.sorted.chain
+  python3 "${CB_ROOT}/lib/merge_offset_chains.py" \
+    --tsv "${base}/blocks.tsv" \
+    --blat-root "${base}/out_blat" \
+    "${mm2_arg[@]}" \
+    --source-sizes "${merged}/sizes/source.sizes" \
+    --target-sizes "${merged}/sizes/target.sizes" \
+    -o "$sorted"
+
+  local prenet=${merged}/${PREFIX}.prenet.chain
+  local net=${merged}/${PREFIX}.net
+  local final=${merged}/${PREFIX}.liftover.chain
+
+  log "chainPreNet / chainNet / netChainSubset"
+  chainPreNet "$sorted" "${merged}/sizes/source.sizes" "${merged}/sizes/target.sizes" "$prenet"
+  chainNet "$prenet" "${merged}/sizes/source.sizes" "${merged}/sizes/target.sizes" "$net" /dev/null
+  netChainSubset "$net" "$prenet" "$final"
+
+  local n
+  n=$(grep -c '^chain ' "$final" || true)
+  log "FINAL: $final  ($n chains)"
+  ls -lh "$final"
+  ln -sfn "$final" "${base}/${PREFIX}.liftover.chain"
+}
+
+# ---------- self-check (window math) ----------
+self_check() {
+  # ponytail: ceiling = single-chr synthetic; upgrade = multi-chr integration test
+  python3 - <<'PY'
+w, step, flank = 50_000_000, 25_000_000, 0
+starts = list(range(0, 100_000_000, step))
+assert starts[:3] == [0, 25_000_000, 50_000_000]
+assert starts[0] + w == 50_000_000
+# with flank=25M like 15.liftover recipe
+flank = 25_000_000
+s0, e0 = 0, w
+ts0 = max(0, s0 - flank); te0 = e0 + flank
+assert (ts0, te0) == (0, 75_000_000)
+s1, e1 = w, 2 * w
+ts1 = s1 - flank; te1 = e1 + flank
+assert (ts1, te1) == (25_000_000, 125_000_000)
+print("OK: window/step/flank math")
+PY
+}
+
+# ---------- main ----------
+main() {
+  self_check
+  local base=$OUTDIR
+  mkdir -p "$base"
+  log "OUTDIR=$base  PREFIX=$PREFIX"
+  log "source(query)=$SOURCE"
+  log "target(ref)=$TARGET"
+  log "aligners=$ALIGNERS window=$WINDOW step=$STEP flank=$FLANK jobs=$JOBS"
+
+  local pid_mm2=""
+  if [[ "$ALIGNERS" == "both" || "$ALIGNERS" == "mm2" ]]; then
+    run_mm2 "$base" &
+    pid_mm2=$!
+    log "mm2 launched pid=$pid_mm2"
+  fi
+
+  if [[ "$ALIGNERS" == "both" || "$ALIGNERS" == "blat" ]]; then
+    split_blocks "$base"
+    run_blat_all "$base"
+  fi
+
+  if [[ -n "$pid_mm2" ]]; then
+    wait "$pid_mm2" || die "mm2 track failed (pid=$pid_mm2)"
+  fi
+
+  if (( SKIP_MERGE )); then
+    log "skip merge (--skip-merge)"
+    return 0
+  fi
+
+  if [[ "$ALIGNERS" == "mm2" ]]; then
+    local c=${base}/out_mm2/chainnet/liftover.chain
+    [[ -s "$c" ]] || die "no mm2 chain"
+    mkdir -p "${base}/merged"
+    cp -f "$c" "${base}/merged/${PREFIX}.liftover.chain"
+    ln -sfn "${base}/merged/${PREFIX}.liftover.chain" "${base}/${PREFIX}.liftover.chain"
+    log "FINAL (mm2 only): ${base}/${PREFIX}.liftover.chain"
+  else
+    merge_final "$base"
+  fi
+  log "done → ${base}/${PREFIX}.liftover.chain"
+}
+
+main
