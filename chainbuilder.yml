@@ -1,10 +1,10 @@
-# ChainBuilder conda environment (= nf-LO deps + ChainBuilder extras)
-# Create yourself:
+# ChainBuilder conda environment (= nf-LO deps + stitch/cascade extras)
 #   conda env create -f chainbuilder.yml
 #   conda activate chainbuilder
-#   ./chainbuilder --ref ... --query ... -o ... -p ...
+#   ./chainbuilder run --ref-np ... --ref-ncp ... --query ... -o ...
+#   ./chainbuilder run --query-np ... --query-ncp ... --ref ... -o ...
 # Also needed: a local nf-LO checkout (--nflo), not installed via conda.
-name: chainbuilder
+name: chainbuilder3
 channels:
   - conda-forge
   - bioconda
@@ -14,6 +14,7 @@ dependencies:
   - python>=3.9
   - nextflow>=23.04
   - samtools>=1.15
+  - mummer4>=4.0
 
   # --- nf-LO (from nf-LO-main/environment.yml) ---
   - bedtools=2.31.0
@@ -35,6 +36,7 @@ dependencies:
   - ucsc-chainmergesort=377
   - ucsc-chainnet=377
   - ucsc-chainprenet=377
+  - ucsc-chainsort
   - ucsc-chainsplit=377
   - ucsc-chainstitchid=377
   - ucsc-chaintoaxt=377

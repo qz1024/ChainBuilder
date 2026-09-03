@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# ChainBuilder: mm2(nf-LO) ∥ windowed-blat(nf-LO) → merge+PreNet → final chain
+# ChainBuilder: stitch(NP+200N+NCP) → nf-LO minimap2 backbone → unstitch
+#              → cascade gap rescue → PreNet/Net → one liftover.chain
+# Modes:
+#   ref-side stitch:  --query Q --ref-np NP [--ref-ncp NCP]     gaps on t(query)
+#   query-side stitch: --query-np NP [--query-ncp NCP] --ref R  gaps on q(ref) if NCP
 # Usage:
-#   conda env create -f chainbuilder.yml && conda activate chainbuilder
-#   ./chainbuilder --ref tgt.fa --query src.fa -o out -p pref
+#   conda activate chainbuilder
+#   ./chainbuilder run --ref-np np.fa --ref-ncp ncp.fa --query q.fa -o out
+#   ./chainbuilder run --query-np np.fa --query-ncp ncp.fa --ref zm16.fa -o out
 set -euo pipefail
 
 CB_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LIB=${CB_ROOT}/lib
 
-# ---- defaults (override via env or flags) ----
-# nf-LO: $NFLO > sibling ../nf-LO-main next to ChainBuilder > --nflo later
+# nf-LO: $NFLO > sibling ../nf-LO-main > --nflo
 if [[ -z "${NFLO:-}" ]]; then
   if [[ -f "${CB_ROOT}/../nf-LO-main/main.nf" ]]; then
     NFLO=$(cd "${CB_ROOT}/../nf-LO-main" && pwd)
@@ -20,27 +25,74 @@ NFLO_ENV=${NFLO_ENV:-}
 NEXTFLOW_BIN=${NEXTFLOW_BIN:-}
 SAMTOOLS=${SAMTOOLS:-}
 
-WINDOW=50000000
-STEP=25000000
-FLANK=0                    # expand target window by ±FLANK (0 = 严格对应分块)
 DISTANCE=near
 MM2_CUSTOM='-cx asm5 -f 0.05'
 MM2_THREADS=32
 MAX_CPUS=48
 MAX_MEM=280GB
-BLAT_CPUS=16
-BLAT_MEM=56GB
-JOBS=8                     # local parallel blat jobs
-ALIGNERS=both              # both|mm2|blat
+RESCUE_THREADS=8
+RESCUE_MM2_THREADS=1   # 1 per job so --rescue-threads can saturate cores
+MAX_WIN=500000         # long gaps split into 500kb jobs for load balance
+MIN_GAP=10000
+FLANK=20000
+PAD=200
 OUTDIR=""
-PREFIX=""                  # output file prefix
-SOURCE=""
-TARGET=""
+PREFIX=""
+QUERY=""
+QUERY_NP=""
+QUERY_NCP=""
+REF_NP=""
+REF_NCP=""
+REF_SINGLE=""   # optional single-ref mode (no stitch)
+STITCH_SIDE=""  # ref | query | "" (no stitch)
+GAP_AXIS=t      # t=query genome; q=ref (when query is NP+NCP)
+GAP_AXIS_CLI="" # optional --gap-axis override
 RESUME=1
-SKIP_MERGE=0
+SKIP_RESCUE=0
+MM2_LOWMEM=1  # fragment long single contigs → many parallel minimap2 jobs
+# UCSC chainNet nets on t; coords break at 2^30 (fills clamp to 2^30-1)
+UCSC_T_MAX=1073741823
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*" >&2; }
+
+# True if UCSC chain file has at least one real chain block (not just ## comments).
+chain_ok() {
+  [[ -s "$1" ]] && grep -q '^chain ' "$1"
+}
+
+mark_done() { mkdir -p "$(dirname "$1")" && date -Is > "$1"; }
+
+# Sum of sequence lengths (via .fai). Call only after ensure_fai is defined.
+fa_total_len() {
+  ensure_fai "$1"
+  awk '{ s += $2 } END { print s + 0 }' "${1}.fai"
+}
+
+# If prior nf-LO run "succeeded" with empty chains (e.g. missing maf-convert),
+# delete those work dirs so nextflow -resume actually re-runs them.
+heal_nflo_partial() {
+  local out_dir=$1 work_dir=$2
+  local chain=${out_dir}/chainnet/liftover.chain
+  if chain_ok "$chain"; then
+    return 0
+  fi
+  local sc=${out_dir}/singlechains
+  local has=0 f
+  if [[ -d "$sc" ]]; then
+    for f in "$sc"/*.chain; do
+      [[ -e "$f" ]] || continue
+      if chain_ok "$f"; then has=1; break; fi
+    done
+  fi
+  if (( has == 0 )) && [[ -d "$work_dir" ]]; then
+    # wipe work so -resume cannot continue a single-contig mm2 after
+    # switching on --mm2_lowmem (faSplit path changes)
+    log "[resume] heal nf-LO: no valid chain → purge work_mm2"
+    rm -rf "$sc" "${out_dir}/chainnet" "${out_dir}/rawchain" "$work_dir"
+    mkdir -p "$work_dir"
+  fi
+}
 
 stem_fa() {
   local b
@@ -51,29 +103,10 @@ stem_fa() {
   echo "$b"
 }
 
-parse_size() {
-  # 50M / 50m / 50Mb / 50000000 → bytes
-  local s=$1
-  if [[ "$s" =~ ^([0-9]+)([KkMmGg]?)(b|B|bp|BP)?$ ]]; then
-    local n=${BASH_REMATCH[1]} u=${BASH_REMATCH[2]}
-    case "$u" in
-      K|k) echo $((n * 1000)) ;;
-      M|m) echo $((n * 1000000)) ;;
-      G|g) echo $((n * 1000000000)) ;;
-      *)   echo "$n" ;;
-    esac
-  else
-    die "bad size: $s (want e.g. 50M or 50000000)"
-  fi
-}
-
 parse_mem() {
-  # Nextflow memory: bare number defaults to G → NGB (no dot)
-  # 56 / 56G / 56g / 56GB / 56.GB / 1.5M → 56GB / 1.5MB …
   local s=$1
   if [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)$ ]]; then
-    echo "${BASH_REMATCH[1]}GB"
-    return
+    echo "${BASH_REMATCH[1]}GB"; return
   fi
   if [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)\.?([KkMmGgTt])[Bb]?$ ]]; then
     local n=${BASH_REMATCH[1]} u=${BASH_REMATCH[3]}
@@ -85,128 +118,209 @@ parse_mem() {
     esac
     return
   fi
-  die "bad mem: $s (want e.g. 56, 56G, 56GB; default unit G)"
+  die "bad mem: $s"
 }
 
 usage() {
   cat <<EOF
-ChainBuilder — generate liftover chain from ref + query FASTA
+ChainBuilder — nf-LO minimap2 backbone + cascade gap rescue
 
 Required:
-  --ref   / --target   FILE   target assembly (lift TO)
-  --query / --source   FILE   source assembly (lift FROM)
-  -o      / --outdir   DIR    output directory
-  -p      / --prefix   NAME   output file prefix (default: <query>_to_<ref>)
+  -o / --outdir DIR
+  and one mode:
+
+  Ref-side stitch (NP[+NCP] is ref; gaps on query/t):
+    --query / --source FILE
+    --ref-np FILE [--ref-ncp FILE]   or   --ref / --target FILE
+
+  Query-side stitch (NP[+NCP] is query; gaps on ref/q when NCP present):
+    --query-np FILE [--query-ncp FILE]
+    --ref / --target FILE
 
 Paths:
-  --nflo DIR                nf-LO-main path
-  --nflo-env DIR            conda env prefix with tools (default: \$CONDA_PREFIX)
-  --nextflow-bin DIR        dir containing nextflow
-  --samtools PATH
+  --nflo DIR              nf-LO-main path (default: sibling ../nf-LO-main)
+  --nflo-env DIR          conda env with tools (default: \$CONDA_PREFIX)
 
-Windowed BLAT (defaults: window=50M, step=25M):
-  --window / --step / --flank SIZE
-
-Aligners:
-  --aligners both|mm2|blat  (default: both, mm2∥blat)
+nf-LO minimap2:
   --distance near|medium|far
-  --mm2-custom 'FLAGS'      (default: '-cx asm5 -f 0.05')
-  --jobs N                  parallel BLAT blocks (default: 8)
+  --mm2-custom 'FLAGS'    (default: '-cx asm5 -f 0.05')
+  --mm2-threads / --max-cpus / --max-mem
+  --mm2-lowmem / --no-mm2-lowmem
+                          fragment long single contigs (default: on)
 
-Resources:
-  --mm2-threads / --max-cpus / --blat-cpus
-  --max-mem / --blat-mem SIZE   (default unit G: 56 ≡ 56G ≡ 56GB)
+Rescue cascade (local mm2 -f0 → nucmer → LASTZ):
+  --rescue-threads N      parallel gap jobs (default 8)
+  --rescue-mm2-threads N  mm2 threads per job (default 1; keep 1 for parallel efficiency)
+  --max-win SIZE          split long gaps into this bp (default 500000)
+  --min-gap / --refine-flank / --pad
+  --skip-rescue
+  --gap-axis t|q          override gap axis (default: auto)
 
 Other:
-  --no-resume / --skip-merge / -h
+  -p / --prefix NAME      (default: <query>_to_<ref>)
+  --resume                resume from finished stages (default on)
+  --no-resume             redo all stages
+  -h
 
-Setup (once):
-  conda env create -f chainbuilder.yml
-  conda activate chainbuilder
+When both NP and NCP are given, ChainBuilder never stitches: it runs NP-only
+and NCP-only nf-LO **in parallel** (half --max-cpus / --mm2-threads /
+--rescue-threads each), then merges the two *.liftover.chain files. Avoids
+UCSC chainNet 2^30 t-limit and giant single-contig mm2.
 
-Example:
-  ./chainbuilder --ref panref.fa --query ak58.fa -o ./out -p ak58_to_panref \\
-      --window 50M --step 25M --jobs 20
+Resume skips a stage only when its output validates:
+  stitch → stitched.fa + stitch_map.tsv
+  mm2    → out_mm2/chainnet/liftover.chain (has 'chain ' lines)
+  unstitch → initial.np_ncp.chain
+  rescue → rescue/rescue.done (+ per-window global.chain reuse)
+  merge  → <prefix>.liftover.chain
+Empty/broken nf-LO singlechains are auto-purged so -resume re-runs them.
+
+Examples:
+  # ak58 → panref NP+NCP (gaps on ak58)
+  ./chainbuilder run --ref-np panref.fa --ref-ncp chrNCP.fa --query ak58.fa -o out
+  # panref NP+NCP → ZM16 (gaps on ZM16)
+  ./chainbuilder run --query-np panref.fa --query-ncp chrNCP.fa --ref ZM16.fa -o out
+  # NP only as ref
+  ./chainbuilder run --ref-np panref.fa --query q.fa -o out
 EOF
 }
 
+# ---------- args ----------
+[[ $# -gt 0 ]] || { usage; exit 1; }
+CMD=$1; shift
+[[ "$CMD" == "run" || "$CMD" == "-h" || "$CMD" == "--help" ]] || die "unknown command: $CMD (want: run)"
+[[ "$CMD" == "run" ]] || { usage; exit 0; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ref|--target) TARGET=$2; shift 2 ;;
-    --query|--source) SOURCE=$2; shift 2 ;;
+    --ref-np) REF_NP=$2; shift 2 ;;
+    --ref-ncp) REF_NCP=$2; shift 2 ;;
+    --query-np) QUERY_NP=$2; shift 2 ;;
+    --query-ncp) QUERY_NCP=$2; shift 2 ;;
+    --ref|--target) REF_SINGLE=$2; shift 2 ;;
+    --query|--source) QUERY=$2; shift 2 ;;
     -o|--outdir) OUTDIR=$2; shift 2 ;;
     -p|--prefix) PREFIX=$2; shift 2 ;;
-    --window) WINDOW=$(parse_size "$2"); shift 2 ;;
-    --step) STEP=$(parse_size "$2"); shift 2 ;;
-    --flank) FLANK=$(parse_size "$2"); shift 2 ;;
-    --aligners) ALIGNERS=$2; shift 2 ;;
     --distance) DISTANCE=$2; shift 2 ;;
     --mm2-custom) MM2_CUSTOM=$2; shift 2 ;;
-    --jobs) JOBS=$2; shift 2 ;;
     --mm2-threads) MM2_THREADS=$2; shift 2 ;;
+    --mm2-lowmem) MM2_LOWMEM=1; shift ;;
+    --no-mm2-lowmem) MM2_LOWMEM=0; shift ;;
     --max-cpus) MAX_CPUS=$2; shift 2 ;;
     --max-mem) MAX_MEM=$(parse_mem "$2"); shift 2 ;;
-    --blat-cpus) BLAT_CPUS=$2; shift 2 ;;
-    --blat-mem) BLAT_MEM=$(parse_mem "$2"); shift 2 ;;
+    --rescue-threads) RESCUE_THREADS=$2; shift 2 ;;
+    --rescue-mm2-threads) RESCUE_MM2_THREADS=$2; shift 2 ;;
+    --max-win) MAX_WIN=$2; shift 2 ;;
+    --min-gap) MIN_GAP=$2; shift 2 ;;
+    --refine-flank|--flank) FLANK=$2; shift 2 ;;
+    --pad) PAD=$2; shift 2 ;;
     --nflo) NFLO=$2; shift 2 ;;
     --nflo-env) NFLO_ENV=$2; shift 2 ;;
     --nextflow-bin) NEXTFLOW_BIN=$2; shift 2 ;;
     --samtools) SAMTOOLS=$2; shift 2 ;;
     --no-resume) RESUME=0; shift ;;
-    --skip-merge) SKIP_MERGE=1; shift ;;
+    --resume) RESUME=1; shift ;;
+    --skip-rescue) SKIP_RESCUE=1; shift ;;
+    --gap-axis) GAP_AXIS_CLI=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown arg: $1 (try --help)" ;;
   esac
 done
 
-[[ -n "$SOURCE" && -n "$TARGET" && -n "$OUTDIR" ]] || { usage; die "need --ref, --query, -o"; }
-[[ -s "$SOURCE" ]] || die "missing source/query: $SOURCE"
-[[ -s "$TARGET" ]] || die "missing target/ref: $TARGET"
+[[ -n "$OUTDIR" ]] || { usage; die "need -o"; }
+
+# Resolve modes: query-side (--query-np) vs ref-side (--query + --ref-np/--ref)
+if [[ -n "$QUERY_NP" ]]; then
+  [[ -z "$QUERY" && -z "$REF_NP" && -z "$REF_NCP" ]] \
+    || die "query-side: use --query-np/--query-ncp + --ref; not --query/--ref-np/--ref-ncp"
+  [[ -n "$REF_SINGLE" ]] || die "query-side: need --ref (target genome)"
+  [[ -s "$QUERY_NP" ]] || die "missing query-np: $QUERY_NP"
+  [[ -z "$QUERY_NCP" || -s "$QUERY_NCP" ]] || die "missing query-ncp: $QUERY_NCP"
+  [[ -s "$REF_SINGLE" ]] || die "missing ref: $REF_SINGLE"
+  QUERY_NP=$(readlink -f "$QUERY_NP")
+  [[ -n "$QUERY_NCP" ]] && QUERY_NCP=$(readlink -f "$QUERY_NCP")
+  REF_SINGLE=$(readlink -f "$REF_SINGLE")
+  TARGET=$REF_SINGLE
+  if [[ -n "$QUERY_NCP" ]]; then
+    STITCH_SIDE=query
+    GAP_AXIS=q
+  else
+    STITCH_SIDE=""
+    GAP_AXIS=t
+    QUERY=$QUERY_NP
+  fi
+  if [[ -z "$PREFIX" ]]; then
+    PREFIX="$(stem_fa "$QUERY_NP")_to_$(stem_fa "$REF_SINGLE")"
+  fi
+elif [[ -n "$QUERY" ]]; then
+  if [[ -n "$REF_SINGLE" ]]; then
+    [[ -z "$REF_NP" && -z "$REF_NCP" ]] || die "use either --ref or --ref-np/--ref-ncp"
+    REF_NP=$REF_SINGLE
+    REF_SINGLE=""
+  fi
+  [[ -n "$REF_NP" ]] || die "need --ref-np (and optional --ref-ncp) or --ref"
+  [[ -s "$QUERY" ]] || die "missing query: $QUERY"
+  [[ -s "$REF_NP" ]] || die "missing ref-np: $REF_NP"
+  [[ -z "$REF_NCP" || -s "$REF_NCP" ]] || die "missing ref-ncp: $REF_NCP"
+  [[ -z "$QUERY_NCP" ]] || die "ref-side: do not pass --query-ncp (use --ref-ncp)"
+  QUERY=$(readlink -f "$QUERY")
+  REF_NP=$(readlink -f "$REF_NP")
+  [[ -n "$REF_NCP" ]] && REF_NCP=$(readlink -f "$REF_NCP")
+  if [[ -n "$REF_NCP" ]]; then
+    STITCH_SIDE=ref
+  else
+    STITCH_SIDE=""
+  fi
+  GAP_AXIS=t
+  if [[ -z "$PREFIX" ]]; then
+    PREFIX="$(stem_fa "$QUERY")_to_$(stem_fa "$REF_NP")"
+  fi
+else
+  usage
+  die "need --query (ref-side) or --query-np (query-side)"
+fi
+
+if [[ -n "$GAP_AXIS_CLI" ]]; then
+  [[ "$GAP_AXIS_CLI" == "t" || "$GAP_AXIS_CLI" == "q" ]] \
+    || die "--gap-axis must be t or q (got: $GAP_AXIS_CLI)"
+  GAP_AXIS=$GAP_AXIS_CLI
+fi
+
 [[ -n "$NFLO" && -d "$NFLO" && -f "$NFLO/main.nf" ]] \
   || die "nf-LO not found (set NFLO=... or --nflo DIR; expected sibling ../nf-LO-main)"
-(( STEP > 0 && WINDOW > 0 )) || die "window/step must be > 0"
-[[ "$ALIGNERS" =~ ^(both|mm2|blat)$ ]] || die "--aligners must be both|mm2|blat"
 
-# abs paths + prefix
-SOURCE=$(readlink -f "$SOURCE")
-TARGET=$(readlink -f "$TARGET")
 mkdir -p "$OUTDIR"
 OUTDIR=$(readlink -f "$OUTDIR")
-if [[ -z "$PREFIX" ]]; then
-  PREFIX="$(stem_fa "$SOURCE")_to_$(stem_fa "$TARGET")"
-fi
 PREFIX=${PREFIX//\//_}
 
-# tool env: --nflo-env > CONDA_PREFIX (must activate chainbuilder, or pass flag)
+# tool env
 if [[ -z "$NFLO_ENV" ]]; then
   [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/bin" ]] \
     || die "no tool env: conda activate chainbuilder, or --nflo-env DIR"
   NFLO_ENV=$CONDA_PREFIX
 fi
 [[ -d "$NFLO_ENV" ]] || die "tool env not found: $NFLO_ENV"
-[[ -x "${NFLO_ENV}/bin/minimap2" ]] || die "minimap2 missing in $NFLO_ENV (conda env create -f ${CB_ROOT}/chainbuilder.yml)"
+[[ -x "${NFLO_ENV}/bin/minimap2" ]] || die "minimap2 missing in $NFLO_ENV"
 
-# nextflow: --nextflow-bin > NFLO_ENV/bin > PATH
 if [[ -z "$NEXTFLOW_BIN" ]]; then
   if [[ -x "${NFLO_ENV}/bin/nextflow" ]]; then
     NEXTFLOW_BIN=${NFLO_ENV}/bin
   elif command -v nextflow >/dev/null 2>&1; then
     NEXTFLOW_BIN=$(dirname "$(command -v nextflow)")
   else
-    die "nextflow not found (need $NFLO_ENV/bin/nextflow, PATH, or --nextflow-bin DIR)"
+    die "nextflow not found (need $NFLO_ENV/bin/nextflow or --nextflow-bin DIR)"
   fi
 fi
 if [[ -x "${NEXTFLOW_BIN}" && ! -d "${NEXTFLOW_BIN}" ]]; then
   NEXTFLOW_BIN=$(dirname "$NEXTFLOW_BIN")
 fi
-# samtools: --samtools > NFLO_ENV/bin > PATH
 if [[ -z "$SAMTOOLS" ]]; then
   if [[ -x "${NFLO_ENV}/bin/samtools" ]]; then
     SAMTOOLS=${NFLO_ENV}/bin/samtools
   elif command -v samtools >/dev/null 2>&1; then
     SAMTOOLS=$(command -v samtools)
   else
-    die "samtools not found (need $NFLO_ENV/bin/samtools, PATH, or --samtools PATH)"
+    die "samtools not found"
   fi
 fi
 [[ -x "${NEXTFLOW_BIN}/nextflow" ]] || die "nextflow not found under $NEXTFLOW_BIN"
@@ -221,7 +335,7 @@ fi
 export NXF_OFFLINE=${NXF_OFFLINE:-true}
 export CHAINBUILDER_NFLO_ENV="$NFLO_ENV"
 log "tool env: $NFLO_ENV"
-log "prefix: $PREFIX"
+log "prefix: $PREFIX  nf-LO: $NFLO"
 
 NF_CFG=${CB_ROOT}/conf/nflo_conda.config
 RESUME_FLAG=()
@@ -232,91 +346,136 @@ ensure_fai() {
   [[ -f "${fa}.fai" ]] || "$SAMTOOLS" faidx "$fa"
 }
 
-extract_fa() {
-  local fa=$1 chr=$2 start=$3 end=$4 out_fa=$5
-  # samtools is 1-based inclusive; start is 0-based half-open
-  local a=$((start + 1)) b=$end
-  "$SAMTOOLS" faidx "$fa" "${chr}:${a}-${b}" | sed "1s/.*/>${chr}/" > "$out_fa"
-  "$SAMTOOLS" faidx "$out_fa"
+run_self_checks() {
+  python3 "${LIB}/stitch_ref.py" --self-check
+  python3 "${LIB}/unstitch_coords.py" --self-check
+  python3 "${LIB}/rescue_gaps.py" --self-check
+  # ponytail: UCSC chainNet clamps t at 2^30-1; keep constant honest
+  (( UCSC_T_MAX == 1073741823 )) || die "UCSC_T_MAX drift (want 2^30-1=1073741823)"
 }
 
-# ---------- 1) split blocks ----------
-split_blocks() {
-  local base=$1
-  local blocks_dir=${base}/blocks
-  local tsv=${base}/blocks.tsv
-  mkdir -p "$blocks_dir"
+# ---------- 1) stitch (if NCP) or NP-only ----------
+# After prep:
+#   QUERY  = nf-LO --source (lift FROM); may be stitched NP+NCP
+#   TARGET = nf-LO --target (lift TO)
+#   CHAIN_T_FA / CHAIN_Q_FA = rescue FASTAs (chain t / q after unstitch)
+#   STITCH_MAP set when stitched
+STITCH_MAP=""
+CHAIN_T_FA=""
+CHAIN_Q_FA=""
 
-  ensure_fai "$SOURCE"
-  ensure_fai "$TARGET"
-
-  echo -e "tag\tblock\tsrc_chr\tsrc_start\tsrc_end\ttgt_chr\ttgt_start\ttgt_end\tsrc_fa\ttgt_fa" > "$tsv"
-
-  # shared chrom names only
-  local chroms
-  chroms=$(awk 'NR==FNR{s[$1]=1; next} ($1 in s){print $1}' "${SOURCE}.fai" "${TARGET}.fai")
-  [[ -n "$chroms" ]] || die "no shared chromosome names between source and target"
-
-  local tag=genome
-  local out_dir=${blocks_dir}/${tag}
-  mkdir -p "$out_dir"
-  local block=0
-
-  while read -r chr; do
-    local src_len tgt_len
-    src_len=$(awk -v c="$chr" '$1==c{print $2; exit}' "${SOURCE}.fai")
-    tgt_len=$(awk -v c="$chr" '$1==c{print $2; exit}' "${TARGET}.fai")
-    local src_start=0
-    while (( src_start < src_len )); do
-      local src_end=$((src_start + WINDOW))
-      (( src_end > src_len )) && src_end=$src_len
-
-      local tgt_start=$((src_start - FLANK))
-      (( tgt_start < 0 )) && tgt_start=0
-      local tgt_end=$((src_end + FLANK))
-      (( tgt_end > tgt_len )) && tgt_end=$tgt_len
-
-      if (( tgt_end <= tgt_start || src_end <= src_start )); then
-        log "SKIP ${chr} src ${src_start}-${src_end}: empty window"
-        (( src_start += STEP ))
-        continue
-      fi
-
-      local bid
-      bid=$(printf '%04d' "$block")
-      local src_out=${out_dir}/src_b${bid}.fa
-      local tgt_out=${out_dir}/tgt_b${bid}.fa
-      extract_fa "$SOURCE" "$chr" "$src_start" "$src_end" "$src_out"
-      extract_fa "$TARGET" "$chr" "$tgt_start" "$tgt_end" "$tgt_out"
-
-      echo -e "${tag}\t${bid}\t${chr}\t${src_start}\t${src_end}\t${chr}\t${tgt_start}\t${tgt_end}\t${src_out}\t${tgt_out}" >> "$tsv"
-      log "block b${bid}: ${chr} src ${src_start}-${src_end} ↔ tgt ${tgt_start}-${tgt_end}"
-      ((++block))
-      (( src_start += STEP ))
-    done
-  done <<< "$chroms"
-
-  local n
-  n=$(tail -n +2 "$tsv" | wc -l)
-  (( n > 0 )) || die "zero blocks written"
-  log "Wrote $tsv ($n blocks; window=$WINDOW step=$STEP flank=$FLANK)"
+do_stitch() {
+  # sets STITCH_MAP; writes stitched.fa; echoes path on stdout
+  local np=$1 ncp=$2
+  local stitch_fa=${OUTDIR}/stitched.fa
+  STITCH_MAP=${OUTDIR}/stitch_map.tsv
+  ensure_fai "$np"
+  ensure_fai "$ncp"
+  if (( RESUME )) && [[ -s "$stitch_fa" && -s "$STITCH_MAP" ]]; then
+    log "[resume] skip stitch: $stitch_fa"
+  else
+    log "stitch NP + ${PAD}N + NCP ($STITCH_SIDE-side)"
+    python3 "${LIB}/stitch_ref.py" --np "$np" --ncp "$ncp" \
+      -o "$stitch_fa" -m "$STITCH_MAP" --pad "$PAD"
+    "$SAMTOOLS" faidx "$stitch_fa"
+  fi
+  printf '%s\n' "$stitch_fa"
 }
 
-# ---------- 2a) mm2 via nf-LO ----------
-run_mm2() {
-  local base=$1
-  local run_dir=${base}/run_mm2
-  local out_dir=${base}/out_mm2
-  local work_dir=${base}/work_mm2
+prep_genomes() {
+  if [[ "$STITCH_SIDE" == "query" ]]; then
+    # panref NP+NCP → ZM16: stitch is source; TARGET already = ref
+    # avoid $(...) so STITCH_MAP assignment persists
+    do_stitch "$QUERY_NP" "$QUERY_NCP" > "${OUTDIR}/.stitch_path"
+    QUERY=$(<"${OUTDIR}/.stitch_path")
+    ensure_fai "$TARGET"
+    CHAIN_Q_FA=$TARGET
+    CHAIN_T_FA=${OUTDIR}/query_NP_NCP.fa
+    if (( RESUME )) && [[ -s "$CHAIN_T_FA" ]]; then
+      log "[resume] skip combined query"
+    else
+      cat "$QUERY_NP" "$QUERY_NCP" > "$CHAIN_T_FA"
+      "$SAMTOOLS" faidx "$CHAIN_T_FA"
+    fi
+    GAP_AXIS=q
+    log "mode=query-side stitch; gap_axis=q (holes on ref=$TARGET)"
+  elif [[ "$STITCH_SIDE" == "ref" ]]; then
+    ensure_fai "$QUERY"
+    do_stitch "$REF_NP" "$REF_NCP" > "${OUTDIR}/.stitch_path"
+    TARGET=$(<"${OUTDIR}/.stitch_path")
+    CHAIN_T_FA=$QUERY
+    CHAIN_Q_FA=${OUTDIR}/ref_NP_NCP.fa
+    if (( RESUME )) && [[ -s "$CHAIN_Q_FA" ]]; then
+      log "[resume] skip combined ref"
+    else
+      cat "$REF_NP" "$REF_NCP" > "$CHAIN_Q_FA"
+      "$SAMTOOLS" faidx "$CHAIN_Q_FA"
+    fi
+    GAP_AXIS=t
+    log "mode=ref-side stitch; gap_axis=t (holes on query=$QUERY)"
+  elif [[ -n "$QUERY_NP" ]]; then
+    # query NP only → ref
+    QUERY=$QUERY_NP
+    ensure_fai "$QUERY"
+    ensure_fai "$TARGET"
+    CHAIN_T_FA=$QUERY
+    CHAIN_Q_FA=$TARGET
+    STITCH_MAP=""
+    if [[ -z "$GAP_AXIS_CLI" ]]; then
+      GAP_AXIS=t
+    fi
+    log "mode=query NP-only (no stitch); gap_axis=$GAP_AXIS"
+  else
+    # query → ref NP only
+    ensure_fai "$QUERY"
+    ensure_fai "$REF_NP"
+    TARGET=$REF_NP
+    CHAIN_T_FA=$QUERY
+    CHAIN_Q_FA=$REF_NP
+    STITCH_MAP=""
+    GAP_AXIS=t
+    log "mode=ref NP-only (no stitch); gap_axis=t"
+  fi
+}
+
+# ---------- 2) nf-LO minimap2 backbone ----------
+run_mm2_nflo() {
+  local run_dir=${OUTDIR}/run_mm2
+  local out_dir=${OUTDIR}/out_mm2
+  local work_dir=${OUTDIR}/work_mm2
+  local chain=${out_dir}/chainnet/liftover.chain
+  local done=${OUTDIR}/.done.mm2
+  if (( RESUME )) && chain_ok "$chain"; then
+    log "[resume] skip nf-LO mm2: $chain"
+    mark_done "$done"
+    return
+  fi
   mkdir -p "$run_dir" "$out_dir" "$work_dir"
+  if (( RESUME )); then
+    heal_nflo_partial "$out_dir" "$work_dir"
+  fi
   export CHAINBUILDER_EXEC_CPUS="$MAX_CPUS"
   export CHAINBUILDER_EXEC_MEM="$MAX_MEM"
-  log "mm2 nf-LO start → $out_dir"
+  local lowmem_arg=()
+  local mm2_t=$MM2_THREADS
+  if (( MM2_LOWMEM )); then
+    lowmem_arg=(--mm2_lowmem=true)
+    # each chunk job takes minimap2_threads; leave room for several in parallel
+    if (( mm2_t * 2 > MAX_CPUS )); then
+      mm2_t=$(( MAX_CPUS / 4 ))
+      (( mm2_t < 2 )) && mm2_t=2
+      (( mm2_t > 8 )) && mm2_t=8
+      log "mm2_lowmem: minimap2_threads $MM2_THREADS → $mm2_t (≈$((MAX_CPUS / mm2_t)) parallel chunks)"
+    fi
+    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=1 tgtSize=10M mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
+  else
+    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=0 mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
+  fi
   (
     cd "$run_dir"
     nextflow -c "$NF_CFG" run "${NFLO}/main.nf" \
       --target "$TARGET" \
-      --source "$SOURCE" \
+      --source "$QUERY" \
       --aligner minimap2 \
       --distance "$DISTANCE" \
       --custom "$MM2_CUSTOM" \
@@ -324,193 +483,337 @@ run_mm2() {
       --tgtOvlp=100000 \
       --srcSize=10000000 \
       --srcOvlp=100000 \
-      --minimap2_threads "$MM2_THREADS" \
+      --minimap2_threads "$mm2_t" \
       --max_cpus "$MAX_CPUS" \
       --max_memory "$MAX_MEM" \
       --igenomes_ignore \
       --outdir "$out_dir" \
       -work-dir "$work_dir" \
+      "${lowmem_arg[@]}" \
       "${RESUME_FLAG[@]}"
   )
-  log "mm2 nf-LO done"
+  chain_ok "$chain" || die "nf-LO mm2 produced no valid chain: $chain"
+  mark_done "$done"
+  log "nf-LO mm2 done"
 }
 
-# ---------- 2b) one blat block ----------
-run_blat_one() {
-  local base=$1 tag=$2 bid=$3
-  local tsv=${base}/blocks.tsv
-  local line
-  line=$(awk -v t="$tag" -v b="$bid" 'NR>1 && $1==t && $2==b {print; exit}' "$tsv")
-  [[ -n "$line" ]] || die "no blocks.tsv row for ${tag} b${bid}"
-
-  local src_fa tgt_fa
-  src_fa=$(echo "$line" | cut -f9)
-  tgt_fa=$(echo "$line" | cut -f10)
-
-  local run_dir=${base}/run_blat/${tag}/b${bid}
-  local out_dir=${base}/out_blat/${tag}/b${bid}
-  local work_dir=${base}/work_blat/${tag}/b${bid}
-  mkdir -p "$run_dir" "$out_dir" "$work_dir"
-
-  export CHAINBUILDER_EXEC_CPUS="$BLAT_CPUS"
-  export CHAINBUILDER_EXEC_MEM="$BLAT_MEM"
-  log "blat block ${tag}/b${bid}"
-  (
-    cd "$run_dir"
-    nextflow -c "$NF_CFG" run "${NFLO}/main.nf" \
-      --target "$tgt_fa" \
-      --source "$src_fa" \
-      --aligner blat \
-      --distance "$DISTANCE" \
-      --tgtSize=1000000 \
-      --tgtOvlp=500 \
-      --srcSize=100000000 \
-      --srcOvlp=0 \
-      --max_cpus "$BLAT_CPUS" \
-      --max_memory "$BLAT_MEM" \
-      --igenomes_ignore \
-      --outdir "$out_dir" \
-      -work-dir "$work_dir" \
-      "${RESUME_FLAG[@]}"
-  )
-}
-
-run_blat_all() {
-  local base=$1
-  local tsv=${base}/blocks.tsv
-  [[ -f "$tsv" ]] || die "missing $tsv"
-  [[ -x "${NFLO_ENV}/bin/blat" ]] || die "blat missing in $NFLO_ENV"
-
-  local -a jobs=()
-  while IFS=$'\t' read -r tag bid _rest; do
-    while (( ${#jobs[@]} >= JOBS )); do
-      # wait for any one to finish
-      local pid=${jobs[0]}
-      if ! wait "$pid"; then
-        die "blat job pid=$pid failed"
-      fi
-      jobs=("${jobs[@]:1}")
-    done
-    run_blat_one "$base" "$tag" "$bid" &
-    jobs+=($!)
-  done < <(tail -n +2 "$tsv" | cut -f1,2)
-
-  local pid
-  for pid in "${jobs[@]+"${jobs[@]}"}"; do
-    wait "$pid" || die "blat job pid=$pid failed"
-  done
-  log "all blat blocks done"
-}
-
-# ---------- 3) merge + PreNet dedup ----------
-write_sizes() {
-  local out=$1
-  mkdir -p "$out"
-  awk '{print $1"\t"$2}' "${SOURCE}.fai" > "${out}/source.sizes"
-  awk '{print $1"\t"$2}' "${TARGET}.fai" > "${out}/target.sizes"
-}
-
-merge_final() {
-  local base=$1
-  local merged=${base}/merged
-  mkdir -p "$merged"
-  write_sizes "${merged}/sizes"
-
-  local mm2_chain=${base}/out_mm2/chainnet/liftover.chain
-  local mm2_arg=()
-  if [[ "$ALIGNERS" != "blat" && -s "$mm2_chain" ]]; then
-    mm2_arg=(--mm2-chain "$mm2_chain")
-  elif [[ "$ALIGNERS" != "blat" ]]; then
-    log "WARN: mm2 chain missing: $mm2_chain"
+# ---------- 3) unstitch → initial chain on NP/NCP ----------
+make_initial_chain() {
+  local mm2_chain=${OUTDIR}/out_mm2/chainnet/liftover.chain
+  local initial=${OUTDIR}/initial.np_ncp.chain
+  local done=${OUTDIR}/.done.unstitch
+  if (( RESUME )) && chain_ok "$initial"; then
+    log "[resume] skip unstitch: $initial"
+    mark_done "$done"
+    return
   fi
+  if [[ -n "$STITCH_MAP" ]]; then
+    log "unstitch chain → NP/NCP coords"
+    python3 "${LIB}/unstitch_coords.py" --chain "$mm2_chain" --map "$STITCH_MAP" -o "$initial"
+  else
+    cp -f "$mm2_chain" "$initial"
+  fi
+  chain_ok "$initial" || die "empty initial chain"
+  mark_done "$done"
+}
 
-  local sorted=${merged}/${PREFIX}.sorted.chain
-  python3 "${CB_ROOT}/lib/merge_offset_chains.py" \
-    --tsv "${base}/blocks.tsv" \
-    --blat-root "${base}/out_blat" \
-    "${mm2_arg[@]}" \
-    --source-sizes "${merged}/sizes/source.sizes" \
-    --target-sizes "${merged}/sizes/target.sizes" \
-    -o "$sorted"
+# ---------- 4) rescue gaps ----------
+run_rescue() {
+  local initial=${OUTDIR}/initial.np_ncp.chain
+  local rescue_dir=${OUTDIR}/rescue
+  local rescue_chain=${rescue_dir}/rescue.chain
+  local done=${rescue_dir}/rescue.done
+  if (( SKIP_RESCUE )); then
+    mkdir -p "$rescue_dir"
+    : > "$rescue_chain"
+    mark_done "$done"
+    log "skip rescue"
+    return
+  fi
+  if (( RESUME )) && [[ -f "$done" ]] && [[ -f "$rescue_chain" ]]; then
+    log "[resume] skip rescue: $done"
+    return
+  fi
+  # sizes: query.sizes = chain t; target.sizes = chain q (nf-LO / PreNet convention)
+  cut -f1,2 "${CHAIN_T_FA}.fai" > "${OUTDIR}/query.sizes"
+  cut -f1,2 "${CHAIN_Q_FA}.fai" > "${OUTDIR}/target.sizes"
+  local map_arg=()
+  [[ -n "$STITCH_MAP" ]] && map_arg=(--stitch-map "$STITCH_MAP")
+  local resume_args=()
+  (( RESUME )) && resume_args+=(--resume)
+  local axis_msg="t/query"
+  [[ "$GAP_AXIS" == "q" ]] && axis_msg="q/ref"
+  log "cascade gap rescue → $rescue_dir  (block holes on ${axis_msg}; gap_axis=$GAP_AXIS)"
+  # bash<4.4 + set -u: empty "${arr[@]}" is "unbound"; use ${arr[@]+"${arr[@]}"}
+  python3 "${LIB}/rescue_gaps.py" \
+    --chain "$initial" \
+    --target "$CHAIN_T_FA" \
+    --query "$CHAIN_Q_FA" \
+    --outdir "$rescue_dir" \
+    --target-sizes "${OUTDIR}/query.sizes" \
+    --query-sizes "${OUTDIR}/target.sizes" \
+    --gap-axis "$GAP_AXIS" \
+    ${map_arg[@]+"${map_arg[@]}"} \
+    --min-gap "$MIN_GAP" \
+    --flank "$FLANK" \
+    --max-win "$MAX_WIN" \
+    --threads "$RESCUE_THREADS" \
+    --mm2-threads "$RESCUE_MM2_THREADS" \
+    ${resume_args[@]+"${resume_args[@]}"}
+  : >> "$rescue_chain"
+  mark_done "$done"
+}
 
-  local prenet=${merged}/${PREFIX}.prenet.chain
-  local net=${merged}/${PREFIX}.net
-  local final=${merged}/${PREFIX}.liftover.chain
+# ---------- 5a) NP+NCP → parallel NP-only / NCP-only nf-LO, then merge ----------
+# Never stitch when both exist: two child chainbuilder runs (half CPU each).
+_half_pos() {
+  local n=$(( $1 / 2 ))
+  (( n < 1 )) && n=1
+  printf '%s\n' "$n"
+}
 
-  log "chainPreNet / chainNet / netChainSubset"
-  chainPreNet "$sorted" "${merged}/sizes/source.sizes" "${merged}/sizes/target.sizes" "$prenet"
-  chainNet "$prenet" "${merged}/sizes/source.sizes" "${merged}/sizes/target.sizes" "$net" /dev/null
+_split_common_args() {
+  # one argv per line for mapfile; printf avoids echo -e traps
+  printf '%s\n' --nflo "$NFLO" --nflo-env "$NFLO_ENV" \
+    --distance "$DISTANCE" --mm2-custom "$MM2_CUSTOM" \
+    --mm2-threads "$MM2_THREADS" --max-cpus "$MAX_CPUS" --max-mem "$MAX_MEM" \
+    --rescue-threads "$RESCUE_THREADS" --rescue-mm2-threads "$RESCUE_MM2_THREADS" \
+    --max-win "$MAX_WIN" --min-gap "$MIN_GAP" --refine-flank "$FLANK" --pad "$PAD"
+  [[ -n "$NEXTFLOW_BIN" ]] && printf '%s\n' --nextflow-bin "$NEXTFLOW_BIN"
+  [[ -n "$SAMTOOLS" ]] && printf '%s\n' --samtools "$SAMTOOLS"
+  if (( RESUME )); then printf '%s\n' --resume; else printf '%s\n' --no-resume; fi
+  if (( SKIP_RESCUE )); then printf '%s\n' --skip-rescue; fi
+  if (( MM2_LOWMEM )); then printf '%s\n' --mm2-lowmem; else printf '%s\n' --no-mm2-lowmem; fi
+}
+
+_merge_split_chains() {
+  # $1=np_chain $2=ncp_chain; uses CHAIN_T_FA CHAIN_Q_FA OUTDIR PREFIX
+  local np_chain=$1 ncp_chain=$2
+  local final=${OUTDIR}/${PREFIX}.liftover.chain
+  local combined=${OUTDIR}/combined.chain
+  local sorted=${OUTDIR}/combined.sorted.chain
+  local prenet=${OUTDIR}/${PREFIX}.prenet.chain
+  local net=${OUTDIR}/${PREFIX}.net
+
+  chain_ok "$np_chain" || die "split NP produced no chain: $np_chain"
+  chain_ok "$ncp_chain" || die "split NCP produced no chain: $ncp_chain"
+  ensure_fai "$CHAIN_T_FA"
+  ensure_fai "$CHAIN_Q_FA"
+  cut -f1,2 "${CHAIN_T_FA}.fai" > "${OUTDIR}/query.sizes"
+  cut -f1,2 "${CHAIN_Q_FA}.fai" > "${OUTDIR}/target.sizes"
+
+  cat "$np_chain" "$ncp_chain" > "$combined"
+  python3 - "$combined" "${combined}.renum" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+cid = 1
+with open(src) as fi, open(dst, "w") as fo:
+    for line in fi:
+        if line.startswith("chain "):
+            x = line.split()
+            x[-1] = str(cid)
+            cid += 1
+            fo.write(" ".join(x) + "\n")
+        else:
+            fo.write(line)
+PY
+  mv -f "${combined}.renum" "$combined"
+  chainSort "$combined" "$sorted"
+  log "chainPreNet / chainNet / netChainSubset (NP+NCP parallel merge)"
+  chainPreNet "$sorted" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$prenet"
+  chainNet "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
   netChainSubset "$net" "$prenet" "$final"
-
+  chain_ok "$final" || die "split merge produced no valid chain: $final"
+  mark_done "${OUTDIR}/.done.split_np_ncp"
   local n
   n=$(grep -c '^chain ' "$final" || true)
-  log "FINAL: $final  ($n chains)"
-  ls -lh "$final"
-  ln -sfn "$final" "${base}/${PREFIX}.liftover.chain"
+  log "FINAL: $final ($n chains; parallel NP+NCP; t=query-side q=ref-side)"
 }
 
-# ---------- self-check (window math) ----------
-self_check() {
-  # ponytail: ceiling = single-chr synthetic; upgrade = multi-chr integration test
-  python3 - <<'PY'
-w, step, flank = 50_000_000, 25_000_000, 0
-starts = list(range(0, 100_000_000, step))
-assert starts[:3] == [0, 25_000_000, 50_000_000]
-assert starts[0] + w == 50_000_000
-# with flank=25M like 15.liftover recipe
-flank = 25_000_000
-s0, e0 = 0, w
-ts0 = max(0, s0 - flank); te0 = e0 + flank
-assert (ts0, te0) == (0, 75_000_000)
-s1, e1 = w, 2 * w
-ts1 = s1 - flank; te1 = e1 + flank
-assert (ts1, te1) == (25_000_000, 125_000_000)
-print("OK: window/step/flank math")
+run_np_ncp_parallel() {
+  local out_np=${OUTDIR}/split_NP
+  local out_ncp=${OUTDIR}/split_NCP
+  local final=${OUTDIR}/${PREFIX}.liftover.chain
+  local log_np=${OUTDIR}/split_NP.log
+  local log_ncp=${OUTDIR}/split_NCP.log
+  local common=()
+  local save_mm2=$MM2_THREADS save_cpus=$MAX_CPUS save_rescue=$RESCUE_THREADS
+  local pid_np pid_ncp ec=0
+
+  log "NP+NCP present (${STITCH_SIDE}-side): parallel NP-only + NCP-only nf-LO, then merge"
+
+  if (( RESUME )) && chain_ok "$final"; then
+    log "[resume] skip NP/NCP parallel merge: $final"
+    return
+  fi
+
+  # two nextflows share the Slurm allocation — half the thread budget each
+  MM2_THREADS=$(_half_pos "$MM2_THREADS")
+  MAX_CPUS=$(_half_pos "$MAX_CPUS")
+  RESCUE_THREADS=$(_half_pos "$RESCUE_THREADS")
+  log "child budgets: mm2_threads=$MM2_THREADS max_cpus=$MAX_CPUS rescue_threads=$RESCUE_THREADS (parent was ${save_mm2}/${save_cpus}/${save_rescue})"
+  mapfile -t common < <(_split_common_args)
+  MM2_THREADS=$save_mm2
+  MAX_CPUS=$save_cpus
+  RESCUE_THREADS=$save_rescue
+
+  if [[ "$STITCH_SIDE" == "query" ]]; then
+    common+=(--gap-axis q)
+    (
+      "${CB_ROOT}/chainbuilder" run \
+        --query-np "$QUERY_NP" --ref "$REF_SINGLE" \
+        -o "$out_np" -p "${PREFIX}_NP" \
+        "${common[@]}"
+    ) >"$log_np" 2>&1 &
+    pid_np=$!
+    (
+      "${CB_ROOT}/chainbuilder" run \
+        --query-np "$QUERY_NCP" --ref "$REF_SINGLE" \
+        -o "$out_ncp" -p "${PREFIX}_NCP" \
+        "${common[@]}"
+    ) >"$log_ncp" 2>&1 &
+    pid_ncp=$!
+  else
+    common+=(--gap-axis t)
+    (
+      "${CB_ROOT}/chainbuilder" run \
+        --query "$QUERY" --ref-np "$REF_NP" \
+        -o "$out_np" -p "${PREFIX}_NP" \
+        "${common[@]}"
+    ) >"$log_np" 2>&1 &
+    pid_np=$!
+    (
+      "${CB_ROOT}/chainbuilder" run \
+        --query "$QUERY" --ref-np "$REF_NCP" \
+        -o "$out_ncp" -p "${PREFIX}_NCP" \
+        "${common[@]}"
+    ) >"$log_ncp" 2>&1 &
+    pid_ncp=$!
+  fi
+
+  log "waiting on parallel children pid_np=$pid_np pid_ncp=$pid_ncp"
+  wait "$pid_np" || ec=1
+  wait "$pid_ncp" || ec=1
+  (( ec == 0 )) || die "parallel NP/NCP failed (ec=$ec); see $log_np and $log_ncp"
+
+  if [[ "$STITCH_SIDE" == "query" ]]; then
+    CHAIN_T_FA=${OUTDIR}/query_NP_NCP.fa
+    CHAIN_Q_FA=$REF_SINGLE
+    if (( RESUME )) && [[ -s "$CHAIN_T_FA" ]]; then
+      log "[resume] skip combined query fasta"
+    else
+      cat "$QUERY_NP" "$QUERY_NCP" > "$CHAIN_T_FA"
+      "$SAMTOOLS" faidx "$CHAIN_T_FA"
+    fi
+  else
+    CHAIN_T_FA=$QUERY
+    CHAIN_Q_FA=${OUTDIR}/target_NP_NCP.fa
+    if (( RESUME )) && [[ -s "$CHAIN_Q_FA" ]]; then
+      log "[resume] skip combined target fasta"
+    else
+      cat "$REF_NP" "$REF_NCP" > "$CHAIN_Q_FA"
+      "$SAMTOOLS" faidx "$CHAIN_Q_FA"
+    fi
+  fi
+  _merge_split_chains \
+    "${out_np}/${PREFIX}_NP.liftover.chain" \
+    "${out_ncp}/${PREFIX}_NCP.liftover.chain"
+}
+
+# ---------- 5) merge + PreNet/Net → one final chain ----------
+merge_final() {
+  local initial=${OUTDIR}/initial.np_ncp.chain
+  local rescue=${OUTDIR}/rescue/rescue.chain
+  local combined=${OUTDIR}/combined.chain
+  local sorted=${OUTDIR}/combined.sorted.chain
+  local prenet=${OUTDIR}/${PREFIX}.prenet.chain
+  local net=${OUTDIR}/${PREFIX}.net
+  local final=${OUTDIR}/${PREFIX}.liftover.chain
+  local done=${OUTDIR}/.done.merge
+
+  if (( RESUME )) && chain_ok "$final"; then
+    log "[resume] skip merge: $final"
+    return
+  fi
+
+  cut -f1,2 "${CHAIN_T_FA}.fai" > "${OUTDIR}/query.sizes"
+  cut -f1,2 "${CHAIN_Q_FA}.fai" > "${OUTDIR}/target.sizes"
+
+  [[ -f "$rescue" ]] || : > "$rescue"
+  cat "$initial" "$rescue" > "$combined"
+  # initial + rescue both reuse id=1… → renumber before PreNet/Net
+  python3 - "$combined" "${combined}.renum" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+cid = 1
+with open(src) as fi, open(dst, "w") as fo:
+    for line in fi:
+        if line.startswith("chain "):
+            x = line.split()
+            x[-1] = str(cid)
+            cid += 1
+            fo.write(" ".join(x) + "\n")
+        else:
+            fo.write(line)
 PY
+  mv -f "${combined}.renum" "$combined"
+  chainSort "$combined" "$sorted"
+
+  # t = lift-from (CHAIN_T), q = lift-to (CHAIN_Q)
+  log "chainPreNet / chainNet / netChainSubset"
+  chainPreNet "$sorted" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$prenet"
+  chainNet "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
+  netChainSubset "$net" "$prenet" "$final"
+
+  chain_ok "$final" || die "merge produced no valid chain: $final"
+  mark_done "$done"
+  local n
+  n=$(grep -c '^chain ' "$final" || true)
+  log "FINAL: $final ($n chains; t=query-side q=ref-side)"
 }
 
 # ---------- main ----------
 main() {
-  self_check
-  local base=$OUTDIR
-  mkdir -p "$base"
-  log "OUTDIR=$base  PREFIX=$PREFIX"
-  log "source(query)=$SOURCE"
-  log "target(ref)=$TARGET"
-  log "aligners=$ALIGNERS window=$WINDOW step=$STEP flank=$FLANK jobs=$JOBS"
+  run_self_checks
+  log "OUTDIR=$OUTDIR PREFIX=$PREFIX resume=$RESUME stitch_side=${STITCH_SIDE:-none} gap_axis=$GAP_AXIS"
 
-  local pid_mm2=""
-  if [[ "$ALIGNERS" == "both" || "$ALIGNERS" == "mm2" ]]; then
-    run_mm2 "$base" &
-    pid_mm2=$!
-    log "mm2 launched pid=$pid_mm2"
+  # Both NP and NCP → parallel child nf-LO (no stitch), then merge.
+  # Exception: resume a mid-flight stitch outdir (e.g. 1A almost done in rescue).
+  if [[ "$STITCH_SIDE" == "query" || "$STITCH_SIDE" == "ref" ]]; then
+    local final=${OUTDIR}/${PREFIX}.liftover.chain
+    local initial=${OUTDIR}/initial.np_ncp.chain
+    if (( RESUME )) && [[ -s "${OUTDIR}/stitched.fa" ]] && chain_ok "$initial" \
+      && ! chain_ok "$final"; then
+      log "resume existing stitch pipeline (skip NP/NCP parallel)"
+    else
+      run_np_ncp_parallel
+      log "done → ${OUTDIR}/${PREFIX}.liftover.chain"
+      return
+    fi
   fi
 
-  if [[ "$ALIGNERS" == "both" || "$ALIGNERS" == "blat" ]]; then
-    split_blocks "$base"
-    run_blat_all "$base"
+  # NP-only / single-genome path
+  if (( RESUME )); then
+    local c=${OUTDIR}/out_mm2/chainnet/liftover.chain
+    local i=${OUTDIR}/initial.np_ncp.chain
+    local r=${OUTDIR}/rescue/rescue.done
+    local f=${OUTDIR}/${PREFIX}.liftover.chain
+    log "[resume] plan: mm2=$(chain_ok "$c" && echo skip || echo run) unstitch=$(chain_ok "$i" && echo skip || echo run) rescue=$([ -f "$r" ] && echo skip || echo run) merge=$(chain_ok "$f" && echo skip || echo run)"
   fi
-
-  if [[ -n "$pid_mm2" ]]; then
-    wait "$pid_mm2" || die "mm2 track failed (pid=$pid_mm2)"
+  prep_genomes
+  ensure_fai "$QUERY"
+  ensure_fai "$TARGET"
+  # Safety: nf-LO source becomes chain t; refuse impossible sizes.
+  local src_len
+  src_len=$(fa_total_len "$QUERY")
+  if (( src_len > UCSC_T_MAX )); then
+    die "nf-LO source/chain-t length ${src_len} > ${UCSC_T_MAX} (2^30-1); UCSC chainNet cannot net it"
   fi
-
-  if (( SKIP_MERGE )); then
-    log "skip merge (--skip-merge)"
-    return 0
-  fi
-
-  if [[ "$ALIGNERS" == "mm2" ]]; then
-    local c=${base}/out_mm2/chainnet/liftover.chain
-    [[ -s "$c" ]] || die "no mm2 chain"
-    mkdir -p "${base}/merged"
-    cp -f "$c" "${base}/merged/${PREFIX}.liftover.chain"
-    ln -sfn "${base}/merged/${PREFIX}.liftover.chain" "${base}/${PREFIX}.liftover.chain"
-    log "FINAL (mm2 only): ${base}/${PREFIX}.liftover.chain"
-  else
-    merge_final "$base"
-  fi
-  log "done → ${base}/${PREFIX}.liftover.chain"
+  run_mm2_nflo
+  make_initial_chain
+  run_rescue
+  merge_final
+  log "done → ${OUTDIR}/${PREFIX}.liftover.chain"
 }
 
 main
