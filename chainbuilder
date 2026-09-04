@@ -26,15 +26,16 @@ NEXTFLOW_BIN=${NEXTFLOW_BIN:-}
 SAMTOOLS=${SAMTOOLS:-}
 
 DISTANCE=near
-MM2_CUSTOM='-cx asm5 -f 0.05'
+# Tightened for wheat/PanRef bridge: asm5 + 10kb min-gap missed ~6–7kb block holes.
+MM2_CUSTOM='-cx asm20 -f 0.02'
 MM2_THREADS=32
 MAX_CPUS=48
 MAX_MEM=280GB
 RESCUE_THREADS=8
 RESCUE_MM2_THREADS=1   # 1 per job so --rescue-threads can saturate cores
-MAX_WIN=500000         # long gaps split into 500kb jobs for load balance
-MIN_GAP=10000
-FLANK=20000
+MAX_WIN=200000         # smaller tiles → better fill of hard/NCP internal holes
+MIN_GAP=2000           # 1bp liftover fails inside sub-10kb block gaps
+FLANK=50000            # larger anchors for terminal / divergent gaps
 PAD=200
 OUTDIR=""
 PREFIX=""
@@ -50,6 +51,11 @@ GAP_AXIS_CLI="" # optional --gap-axis override
 RESUME=1
 SKIP_RESCUE=0
 MM2_LOWMEM=1  # fragment long single contigs → many parallel minimap2 jobs
+FORCE_BED=""
+RESCUE_MM2_PRESET=asm20
+RE_CHAIN=""
+RE_T_FA=""      # chain-t FASTA for re-rescue
+RE_Q_FA=""      # chain-q FASTA for re-rescue
 # UCSC chainNet nets on t; coords break at 2^30 (fills clamp to 2^30-1)
 UCSC_T_MAX=1073741823
 
@@ -125,6 +131,11 @@ usage() {
   cat <<EOF
 ChainBuilder — nf-LO minimap2 backbone + cascade gap rescue
 
+Commands:
+  run         full build (nf-LO + rescue + PreNet/Net)
+  re-rescue   fill block holes in an existing *.liftover.chain (no nf-LO)
+
+==== run ====
 Required:
   -o / --outdir DIR
   and one mode:
@@ -137,22 +148,36 @@ Required:
     --query-np FILE [--query-ncp FILE]
     --ref / --target FILE
 
+==== re-rescue ====
+Required:
+  --chain FILE            existing liftover.chain (t→q)
+  --t-fa FILE             chain-t FASTA (lift-from / query genome)
+  --q-fa FILE             chain-q FASTA (lift-to / ref genome)
+  -o / --outdir DIR
+Optional:
+  --force-bed FILE        BED on gap-axis; force-rescue these windows
+  --gap-axis t|q          default t
+  -p / --prefix NAME
+
 Paths:
   --nflo DIR              nf-LO-main path (default: sibling ../nf-LO-main)
   --nflo-env DIR          conda env with tools (default: \$CONDA_PREFIX)
 
 nf-LO minimap2:
   --distance near|medium|far
-  --mm2-custom 'FLAGS'    (default: '-cx asm5 -f 0.05')
+  --mm2-custom 'FLAGS'    (default: '-cx asm20 -f 0.02')
   --mm2-threads / --max-cpus / --max-mem
   --mm2-lowmem / --no-mm2-lowmem
                           fragment long single contigs (default: on)
 
-Rescue cascade (local mm2 -f0 → nucmer → LASTZ):
+Rescue cascade (local mm2_sens → mm2 -f0 → nucmer → LASTZ):
   --rescue-threads N      parallel gap jobs (default 8)
   --rescue-mm2-threads N  mm2 threads per job (default 1; keep 1 for parallel efficiency)
-  --max-win SIZE          split long gaps into this bp (default 500000)
-  --min-gap / --refine-flank / --pad
+  --rescue-mm2-preset X   preset for mm2_sens step (default asm20)
+  --max-win SIZE          split long gaps into this bp (default 200000)
+  --min-gap SIZE          min block hole to rescue (default 2000)
+  --refine-flank / --pad
+  --force-bed FILE        also rescue these BED intervals (gap-axis)
   --skip-rescue
   --gap-axis t|q          override gap axis (default: auto)
 
@@ -180,16 +205,21 @@ Examples:
   ./chainbuilder run --ref-np panref.fa --ref-ncp chrNCP.fa --query ak58.fa -o out
   # panref NP+NCP → ZM16 (gaps on ZM16)
   ./chainbuilder run --query-np panref.fa --query-ncp chrNCP.fa --ref ZM16.fa -o out
-  # NP only as ref
-  ./chainbuilder run --ref-np panref.fa --query q.fa -o out
+  # re-fill internal block gaps in an existing chain (bridge Stage1 holes)
+  ./chainbuilder re-rescue \\
+    --chain ak58_to_panref_1A.liftover.chain \\
+    --t-fa ak58_chr1A.fa --q-fa WheatPanRef.fa \\
+    -o out_reresuce -p ak58_to_panref \\
+    --min-gap 2000 --max-win 200000 --force-bed fix_AK58_to_PanRef.regions.bed
 EOF
 }
 
 # ---------- args ----------
 [[ $# -gt 0 ]] || { usage; exit 1; }
 CMD=$1; shift
-[[ "$CMD" == "run" || "$CMD" == "-h" || "$CMD" == "--help" ]] || die "unknown command: $CMD (want: run)"
-[[ "$CMD" == "run" ]] || { usage; exit 0; }
+[[ "$CMD" == "run" || "$CMD" == "re-rescue" || "$CMD" == "-h" || "$CMD" == "--help" ]] \
+  || die "unknown command: $CMD (want: run | re-rescue)"
+[[ "$CMD" == "run" || "$CMD" == "re-rescue" ]] || { usage; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -199,6 +229,11 @@ while [[ $# -gt 0 ]]; do
     --query-ncp) QUERY_NCP=$2; shift 2 ;;
     --ref|--target) REF_SINGLE=$2; shift 2 ;;
     --query|--source) QUERY=$2; shift 2 ;;
+    --chain) RE_CHAIN=$2; shift 2 ;;
+    --t-fa|--target-fa) RE_T_FA=$2; shift 2 ;;
+    --q-fa|--query-fa) RE_Q_FA=$2; shift 2 ;;
+    --force-bed) FORCE_BED=$2; shift 2 ;;
+    --rescue-mm2-preset) RESCUE_MM2_PRESET=$2; shift 2 ;;
     -o|--outdir) OUTDIR=$2; shift 2 ;;
     -p|--prefix) PREFIX=$2; shift 2 ;;
     --distance) DISTANCE=$2; shift 2 ;;
@@ -230,7 +265,22 @@ done
 [[ -n "$OUTDIR" ]] || { usage; die "need -o"; }
 
 # Resolve modes: query-side (--query-np) vs ref-side (--query + --ref-np/--ref)
-if [[ -n "$QUERY_NP" ]]; then
+# re-rescue skips this and is handled in main_re_rescue after helpers exist.
+if [[ "$CMD" == "re-rescue" ]]; then
+  [[ -n "$RE_CHAIN" && -s "$RE_CHAIN" ]] || die "re-rescue: need --chain FILE"
+  [[ -n "$RE_T_FA" && -s "$RE_T_FA" ]] || die "re-rescue: need --t-fa FILE (chain-t / lift-from)"
+  [[ -n "$RE_Q_FA" && -s "$RE_Q_FA" ]] || die "re-rescue: need --q-fa FILE (chain-q / lift-to)"
+  [[ -z "$FORCE_BED" || -s "$FORCE_BED" ]] || die "missing --force-bed: $FORCE_BED"
+  RE_CHAIN=$(readlink -f "$RE_CHAIN")
+  RE_T_FA=$(readlink -f "$RE_T_FA")
+  RE_Q_FA=$(readlink -f "$RE_Q_FA")
+  [[ -n "$FORCE_BED" ]] && FORCE_BED=$(readlink -f "$FORCE_BED")
+  GAP_AXIS=${GAP_AXIS_CLI:-t}
+  [[ "$GAP_AXIS" == "t" || "$GAP_AXIS" == "q" ]] || die "--gap-axis must be t or q"
+  if [[ -z "$PREFIX" ]]; then
+    PREFIX="$(stem_fa "$RE_T_FA")_to_$(stem_fa "$RE_Q_FA")"
+  fi
+elif [[ -n "$QUERY_NP" ]]; then
   [[ -z "$QUERY" && -z "$REF_NP" && -z "$REF_NCP" ]] \
     || die "query-side: use --query-np/--query-ncp + --ref; not --query/--ref-np/--ref-ncp"
   [[ -n "$REF_SINGLE" ]] || die "query-side: need --ref (target genome)"
@@ -286,9 +336,6 @@ if [[ -n "$GAP_AXIS_CLI" ]]; then
   GAP_AXIS=$GAP_AXIS_CLI
 fi
 
-[[ -n "$NFLO" && -d "$NFLO" && -f "$NFLO/main.nf" ]] \
-  || die "nf-LO not found (set NFLO=... or --nflo DIR; expected sibling ../nf-LO-main)"
-
 mkdir -p "$OUTDIR"
 OUTDIR=$(readlink -f "$OUTDIR")
 PREFIX=${PREFIX//\//_}
@@ -302,16 +349,24 @@ fi
 [[ -d "$NFLO_ENV" ]] || die "tool env not found: $NFLO_ENV"
 [[ -x "${NFLO_ENV}/bin/minimap2" ]] || die "minimap2 missing in $NFLO_ENV"
 
+# nf-LO only required for full `run`
+if [[ "$CMD" == "run" ]]; then
+  [[ -n "$NFLO" && -d "$NFLO" && -f "$NFLO/main.nf" ]] \
+    || die "nf-LO not found (set NFLO=... or --nflo DIR; expected sibling ../nf-LO-main)"
+fi
+
 if [[ -z "$NEXTFLOW_BIN" ]]; then
   if [[ -x "${NFLO_ENV}/bin/nextflow" ]]; then
     NEXTFLOW_BIN=${NFLO_ENV}/bin
   elif command -v nextflow >/dev/null 2>&1; then
     NEXTFLOW_BIN=$(dirname "$(command -v nextflow)")
-  else
+  elif [[ "$CMD" == "run" ]]; then
     die "nextflow not found (need $NFLO_ENV/bin/nextflow or --nextflow-bin DIR)"
+  else
+    NEXTFLOW_BIN=${NFLO_ENV}/bin
   fi
 fi
-if [[ -x "${NEXTFLOW_BIN}" && ! -d "${NEXTFLOW_BIN}" ]]; then
+if [[ -n "$NEXTFLOW_BIN" && -x "${NEXTFLOW_BIN}" && ! -d "${NEXTFLOW_BIN}" ]]; then
   NEXTFLOW_BIN=$(dirname "$NEXTFLOW_BIN")
 fi
 if [[ -z "$SAMTOOLS" ]]; then
@@ -323,10 +378,12 @@ if [[ -z "$SAMTOOLS" ]]; then
     die "samtools not found"
   fi
 fi
-[[ -x "${NEXTFLOW_BIN}/nextflow" ]] || die "nextflow not found under $NEXTFLOW_BIN"
+if [[ "$CMD" == "run" ]]; then
+  [[ -x "${NEXTFLOW_BIN}/nextflow" ]] || die "nextflow not found under $NEXTFLOW_BIN"
+fi
 [[ -x "$SAMTOOLS" ]] || die "samtools not found: $SAMTOOLS"
 
-export PATH="${NEXTFLOW_BIN}:${NFLO_ENV}/bin:$PATH"
+export PATH="${NEXTFLOW_BIN:+$NEXTFLOW_BIN:}${NFLO_ENV}/bin:$PATH"
 if [[ -d "${NEXTFLOW_BIN%/bin}/lib/jvm" ]]; then
   export JAVA_HOME=${JAVA_HOME:-${NEXTFLOW_BIN%/bin}/lib/jvm}
 elif [[ -d "${NFLO_ENV}/lib/jvm" ]]; then
@@ -543,8 +600,10 @@ run_rescue() {
   (( RESUME )) && resume_args+=(--resume)
   local axis_msg="t/query"
   [[ "$GAP_AXIS" == "q" ]] && axis_msg="q/ref"
-  log "cascade gap rescue → $rescue_dir  (block holes on ${axis_msg}; gap_axis=$GAP_AXIS)"
+  log "cascade gap rescue → $rescue_dir  (block holes on ${axis_msg}; gap_axis=$GAP_AXIS; mm2_sens=$RESCUE_MM2_PRESET)"
   # bash<4.4 + set -u: empty "${arr[@]}" is "unbound"; use ${arr[@]+"${arr[@]}"}
+  local bed_arg=()
+  [[ -n "$FORCE_BED" ]] && bed_arg=(--force-bed "$FORCE_BED")
   python3 "${LIB}/rescue_gaps.py" \
     --chain "$initial" \
     --target "$CHAIN_T_FA" \
@@ -554,11 +613,13 @@ run_rescue() {
     --query-sizes "${OUTDIR}/target.sizes" \
     --gap-axis "$GAP_AXIS" \
     ${map_arg[@]+"${map_arg[@]}"} \
+    ${bed_arg[@]+"${bed_arg[@]}"} \
     --min-gap "$MIN_GAP" \
     --flank "$FLANK" \
     --max-win "$MAX_WIN" \
     --threads "$RESCUE_THREADS" \
     --mm2-threads "$RESCUE_MM2_THREADS" \
+    --mm2-preset "$RESCUE_MM2_PRESET" \
     ${resume_args[@]+"${resume_args[@]}"}
   : >> "$rescue_chain"
   mark_done "$done"
@@ -578,9 +639,11 @@ _split_common_args() {
     --distance "$DISTANCE" --mm2-custom "$MM2_CUSTOM" \
     --mm2-threads "$MM2_THREADS" --max-cpus "$MAX_CPUS" --max-mem "$MAX_MEM" \
     --rescue-threads "$RESCUE_THREADS" --rescue-mm2-threads "$RESCUE_MM2_THREADS" \
+    --rescue-mm2-preset "$RESCUE_MM2_PRESET" \
     --max-win "$MAX_WIN" --min-gap "$MIN_GAP" --refine-flank "$FLANK" --pad "$PAD"
   [[ -n "$NEXTFLOW_BIN" ]] && printf '%s\n' --nextflow-bin "$NEXTFLOW_BIN"
   [[ -n "$SAMTOOLS" ]] && printf '%s\n' --samtools "$SAMTOOLS"
+  [[ -n "$FORCE_BED" ]] && printf '%s\n' --force-bed "$FORCE_BED"
   if (( RESUME )); then printf '%s\n' --resume; else printf '%s\n' --no-resume; fi
   if (( SKIP_RESCUE )); then printf '%s\n' --skip-rescue; fi
   if (( MM2_LOWMEM )); then printf '%s\n' --mm2-lowmem; else printf '%s\n' --no-mm2-lowmem; fi
@@ -773,7 +836,35 @@ PY
 }
 
 # ---------- main ----------
+main_re_rescue() {
+  log "re-rescue OUTDIR=$OUTDIR PREFIX=$PREFIX gap_axis=$GAP_AXIS min_gap=$MIN_GAP max_win=$MAX_WIN flank=$FLANK"
+  log "  chain=$RE_CHAIN"
+  log "  t-fa=$RE_T_FA"
+  log "  q-fa=$RE_Q_FA"
+  [[ -n "$FORCE_BED" ]] && log "  force-bed=$FORCE_BED"
+
+  CHAIN_T_FA=$RE_T_FA
+  CHAIN_Q_FA=$RE_Q_FA
+  STITCH_MAP=""
+  ensure_fai "$CHAIN_T_FA"
+  ensure_fai "$CHAIN_Q_FA"
+
+  cp -f "$RE_CHAIN" "${OUTDIR}/initial.np_ncp.chain"
+  if (( ! RESUME )); then
+    rm -f "${OUTDIR}/rescue/rescue.done" "${OUTDIR}/.done.merge"
+    rm -f "${OUTDIR}/${PREFIX}.liftover.chain"
+  fi
+  run_rescue
+  merge_final
+  log "done → ${OUTDIR}/${PREFIX}.liftover.chain"
+}
+
 main() {
+  if [[ "$CMD" == "re-rescue" ]]; then
+    main_re_rescue
+    return
+  fi
+
   run_self_checks
   log "OUTDIR=$OUTDIR PREFIX=$PREFIX resume=$RESUME stitch_side=${STITCH_SIDE:-none} gap_axis=$GAP_AXIS"
 

@@ -434,6 +434,271 @@ def _build_gap_jobs_on_q(
     return jobs
 
 
+def read_bed(path: str) -> list[tuple[str, int, int]]:
+    """Return (chrom, start0, end0) from BED/TSV; ignore track lines / comments."""
+    out: list[tuple[str, int, int]] = []
+    with open(path) as f:
+        for line in f:
+            if not line.strip() or line.startswith("#") or line.startswith("track"):
+                continue
+            x = line.split()
+            if len(x) < 3:
+                continue
+            try:
+                s, e = int(x[1]), int(x[2])
+            except ValueError:
+                continue
+            if e > s:
+                out.append((x[0], s, e))
+    return out
+
+
+def _dedupe_jobs(jobs: list[GapJob]) -> list[GapJob]:
+    seen: set[tuple] = set()
+    out: list[GapJob] = []
+    for j in jobs:
+        key = (j.t, j.t0, j.t1, j.q, j.q0, j.q1, j.klass)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(j)
+    return out
+
+
+def _jobs_for_interval_on_t(
+    g0: int,
+    g1: int,
+    t: str,
+    tl: int,
+    bl_sorted: list,
+    flank: int,
+    max_win: int,
+    query_sizes: dict[str, int],
+) -> list[GapJob]:
+    """Build GapJob tiles for a forced [g0,g1) on chain-t using flanking blocks."""
+    left = right = None
+    for b in bl_sorted:
+        if b["t1"] <= g0:
+            left = b
+        if b["t0"] >= g1 and right is None:
+            right = b
+            break
+    terminal = g0 == 0 or g1 == tl
+    if not left and not right:
+        return [GapJob(t, tl, g0, g1, "", 0, 0, 0, "no_anchor", "+")]
+
+    if left and right and left["q"] == right["q"]:
+        q, ql, qstrand = left["q"], left["ql"], left["qstrand"]
+        if qstrand == "+":
+            qq0 = max(0, left["q1"] - flank)
+            qq1 = min(ql, right["q0"] + flank)
+        else:
+            qq0 = max(0, min(left["q0"], right["q0"]) - flank)
+            qq1 = min(ql, max(left["q1"], right["q1"]) + flank)
+    elif left:
+        q, ql, qstrand = left["q"], left["ql"], left["qstrand"]
+        span = g1 - g0
+        if qstrand == "+":
+            qq0 = max(0, left["q1"] - flank)
+            qq1 = min(ql, left["q1"] + span + flank)
+        else:
+            qq0 = max(0, left["q0"] - span - flank)
+            qq1 = min(ql, left["q1"] + flank)
+    else:
+        q, ql, qstrand = right["q"], right["ql"], right["qstrand"]
+        span = g1 - g0
+        if qstrand == "+":
+            qq0 = max(0, right["q0"] - span - flank)
+            qq1 = min(ql, right["q0"] + flank)
+        else:
+            qq0 = max(0, right["q0"] - flank)
+            qq1 = min(ql, right["q1"] + span + flank)
+
+    if q in query_sizes:
+        ql = query_sizes[q]
+        qq1 = min(qq1, ql)
+    if qq1 - qq0 < 50:
+        return [GapJob(t, tl, g0, g1, "", 0, 0, 0, "no_anchor", "+")]
+
+    is_ncp = _is_ncp_name(q)
+    if left and _is_ncp_name(left["q"]):
+        is_ncp = True
+    if right and _is_ncp_name(right["q"]):
+        is_ncp = True
+    if is_ncp:
+        klass = "ncp"
+    elif terminal:
+        klass = "terminal"
+    else:
+        klass = "unique"
+
+    jobs: list[GapJob] = []
+    tpos = g0
+    while tpos < g1:
+        tt1 = min(g1, tpos + max_win)
+        span = tt1 - tpos
+        max_q = max(max_win, span + 2 * flank)
+        if g1 > g0 and qq1 > qq0:
+            frac0 = (tpos - g0) / (g1 - g0)
+            frac1 = (tt1 - g0) / (g1 - g0)
+            q0 = qq0 + int((qq1 - qq0) * frac0)
+            q1 = qq0 + int((qq1 - qq0) * frac1)
+            if q1 - q0 < 50:
+                q0, q1 = qq0, qq1
+        else:
+            q0, q1 = qq0, qq1
+        if q1 - q0 > max_q:
+            mid = (q0 + q1) // 2
+            half = max_q // 2
+            q0, q1 = max(0, mid - half), min(ql, mid + half)
+        jobs.append(GapJob(t, tl, tpos, tt1, q, ql, q0, q1, klass, qstrand))
+        tpos = tt1
+    return jobs
+
+
+def jobs_from_force_bed(
+    bed_path: str,
+    chains,
+    flank: int,
+    max_win: int,
+    target_sizes: dict[str, int],
+    query_sizes: dict[str, int],
+    gap_axis: str = "t",
+) -> list[GapJob]:
+    """Force-rescue BED intervals on gap-axis (ignore min-gap; still need anchors)."""
+    if gap_axis != "t":
+        # q-axis force-bed: map BED on q to jobs via existing q builder by
+        # temporarily treating each bed as a synthetic coverage hole.
+        # Practical path: convert each interval into a mini gap list on q.
+        return _jobs_from_force_bed_on_q(
+            bed_path, chains, flank, max_win, target_sizes, query_sizes
+        )
+
+    by_t: dict[str, list] = {}
+    for c in chains:
+        t = c["t"]
+        tl = c["tl"]
+        for t0, t1, q0, q1 in c["blocks"]:
+            by_t.setdefault(t, []).append(
+                {
+                    "t0": t0,
+                    "t1": t1,
+                    "q": c["q"],
+                    "ql": c["ql"],
+                    "q0": min(q0, q1),
+                    "q1": max(q0, q1),
+                    "qstrand": c["qstrand"],
+                }
+            )
+    jobs: list[GapJob] = []
+    for chrom, s, e in read_bed(bed_path):
+        tl = target_sizes.get(chrom)
+        if tl is None:
+            print(f"WARN force-bed: {chrom} not in target-sizes; skip", flush=True)
+            continue
+        s = max(0, min(s, tl))
+        e = max(0, min(e, tl))
+        if e - s < 50:
+            continue
+        bl = by_t.get(chrom, [])
+        bl_sorted = sorted(bl, key=lambda b: b["t0"])
+        jobs.extend(
+            _jobs_for_interval_on_t(
+                s, e, chrom, tl, bl_sorted, flank, max_win, query_sizes
+            )
+        )
+    return jobs
+
+
+def _jobs_from_force_bed_on_q(
+    bed_path: str,
+    chains,
+    flank: int,
+    max_win: int,
+    target_sizes: dict[str, int],
+    query_sizes: dict[str, int],
+) -> list[GapJob]:
+    """Force-bed when gap-axis=q: BED is on ref/q; reuse q-gap job builder logic."""
+    # Build synthetic coverage = all blocks except forced intervals → then
+    # call gaps... Simpler: for each bed, invent left/right from q-sorted blocks.
+    by_q: dict[str, list] = {}
+    for c in chains:
+        for t0, t1, q0, q1 in c["blocks"]:
+            qa, qb = (q0, q1) if q0 < q1 else (q1, q0)
+            by_q.setdefault(c["q"], []).append(
+                {
+                    "q0": qa,
+                    "q1": qb,
+                    "t": c["t"],
+                    "tl": c["tl"],
+                    "t0": t0,
+                    "t1": t1,
+                    "qstrand": c["qstrand"],
+                    "ql": c["ql"],
+                }
+            )
+    jobs: list[GapJob] = []
+    for chrom, s, e in read_bed(bed_path):
+        ql = query_sizes.get(chrom)
+        if ql is None:
+            print(f"WARN force-bed: {chrom} not in query-sizes; skip", flush=True)
+            continue
+        s = max(0, min(s, ql))
+        e = max(0, min(e, ql))
+        if e - s < 50:
+            continue
+        # Use build_gap_jobs on a fake chain set that has a hole exactly at [s,e)
+        # by calling the public builder with min_gap=1 on chains as-is won't force
+        # covered regions. Instead tile with flanking q-blocks:
+        bl = sorted(by_q.get(chrom, []), key=lambda b: b["q0"])
+        left = right = None
+        for b in bl:
+            if b["q1"] <= s:
+                left = b
+            if b["q0"] >= e and right is None:
+                right = b
+                break
+        if not left and not right:
+            jobs.append(GapJob("", 0, 0, 0, chrom, ql, s, e, "no_anchor", "+"))
+            continue
+        # Prefer left anchor's t chrom for window
+        anc = left or right
+        t, tl, qstrand = anc["t"], anc["tl"], anc["qstrand"]
+        span = e - s
+        if left and right and left["t"] == right["t"]:
+            if qstrand == "+":
+                tt0 = max(0, left["t1"] - flank)
+                tt1 = min(tl, right["t0"] + flank)
+            else:
+                tt0 = max(0, min(left["t0"], right["t0"]) - flank)
+                tt1 = min(tl, max(left["t1"], right["t1"]) + flank)
+        elif left:
+            if qstrand == "+":
+                tt0 = max(0, left["t1"] - flank)
+                tt1 = min(tl, left["t1"] + span + flank)
+            else:
+                tt0 = max(0, left["t0"] - span - flank)
+                tt1 = min(tl, left["t1"] + flank)
+        else:
+            if qstrand == "+":
+                tt0 = max(0, right["t0"] - span - flank)
+                tt1 = min(tl, right["t0"] + flank)
+            else:
+                tt0 = max(0, right["t0"] - flank)
+                tt1 = min(tl, right["t1"] + span + flank)
+        if tt1 - tt0 < 50:
+            jobs.append(GapJob("", 0, 0, 0, chrom, ql, s, e, "no_anchor", "+"))
+            continue
+        is_ncp = _is_ncp_name(chrom) or _is_ncp_name(t)
+        klass = "ncp" if is_ncp else ("terminal" if s == 0 or e == ql else "unique")
+        qpos = s
+        while qpos < e:
+            qq1 = min(e, qpos + max_win)
+            jobs.append(GapJob(t, tl, tt0, tt1, chrom, ql, qpos, qq1, klass, qstrand))
+            qpos = qq1
+    return jobs
+
+
 def _self_check() -> None:
     """Tiny synthetic chain: block holes on t and on q."""
     import tempfile
@@ -475,6 +740,30 @@ def _self_check() -> None:
         run_q = [j for j in jobs_q if j.klass != "no_anchor"]
         # blocks cover q 0-10000 and 15000-30000 → gap 10000-15000 (5k)
         assert any(j.q0 == 10000 and j.q1 == 15000 for j in run_q), run_q[:5]
+        forced = jobs_from_force_bed(
+            path,  # not a bed — skip via empty read; use tempfile bed instead
+            chains,
+            flank=1000,
+            max_win=500000,
+            target_sizes={"chrT": 100000},
+            query_sizes={"chrQ": 80000},
+            gap_axis="t",
+        )
+        # path is chain file not bed → 0 jobs ok
+        assert isinstance(forced, list)
+        with tempfile.NamedTemporaryFile("w", delete=False) as hb:
+            hb.write("chrT\t10000\t22000\n")
+            bedp = hb.name
+        forced2 = jobs_from_force_bed(
+            bedp,
+            chains,
+            flank=1000,
+            max_win=500000,
+            target_sizes={"chrT": 100000},
+            query_sizes={"chrQ": 80000},
+            gap_axis="t",
+        )
+        assert any(j.klass != "no_anchor" for j in forced2), forced2
         assert not soft_needs_chunk(100_000, 100_000)
         assert soft_needs_chunk(540_000, 500_000)
         tiles = _tile_1d(540_000)
@@ -486,6 +775,11 @@ def _self_check() -> None:
         print("OK: rescue_gaps block-gap self-check")
     finally:
         os.unlink(path)
+        try:
+            os.unlink(bedp)
+        except Exception:
+            pass
+
 
 def _run(cmd, timeout=None, **kw):
     # ponytail: default timeout kills hung blat/lastz; ceiling → raise --step-timeout
@@ -518,7 +812,7 @@ def _lastz_slot():
         s.release()
 
 
-def try_mm2(tf, qf, out_paf, threads, f_frac, preset="asm5") -> bool:
+def try_mm2(tf, qf, out_paf, threads, f_frac, preset="asm20") -> bool:
     args = [
         "minimap2",
         "-x",
@@ -532,7 +826,6 @@ def try_mm2(tf, qf, out_paf, threads, f_frac, preset="asm5") -> bool:
         args += ["-f", "0"]
     else:
         args += ["-f", str(f_frac)]
-    # high-sens: asm20-ish via -r / lower f already; keep asm5 + optional lower f
     with open(out_paf, "w") as h:
         try:
             _run(args + [tf, qf], stdout=h, stderr=subprocess.DEVNULL)
@@ -921,10 +1214,9 @@ def worker(item):
         return None, None
 
     local_t = max(1, a.mm2_threads)
-    steps = []
-    if job.klass in ("unique", "terminal"):
-        steps.append("mm2_sens")
-    steps += ["mm2_f0", "nucmer", "lastz"]
+    preset = getattr(a, "mm2_preset", "asm20") or "asm20"
+    # Always try sensitive mm2 first (incl. NCP); then -f0 → nucmer → lastz.
+    steps = ["mm2_sens", "mm2_f0", "nucmer", "lastz"]
 
     for step in steps:
         paf = os.path.join(d, f"{step}.paf")
@@ -938,7 +1230,7 @@ def worker(item):
         ok = False
         try:
             if step == "mm2_sens":
-                if not try_mm2(tf, qf, paf, local_t, f_frac=0.0002):
+                if not try_mm2(tf, qf, paf, local_t, f_frac=0.0002, preset=preset):
                     continue
                 if paf_is_weak(paf):
                     continue
@@ -946,7 +1238,7 @@ def worker(item):
                     paf, gc, job.t, job.q, job.t0, job.q0, job.tl, job.ql
                 )
             elif step == "mm2_f0":
-                if not try_mm2(tf, qf, paf, local_t, f_frac=None):
+                if not try_mm2(tf, qf, paf, local_t, f_frac=None, preset=preset):
                     continue
                 ok = paf_to_global_chain(
                     paf, gc, job.t, job.q, job.t0, job.q0, job.tl, job.ql
@@ -966,8 +1258,6 @@ def worker(item):
                 )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as e:
             print(f"[{n:06d}] {step} err: {e}", flush=True)
-            continue
-            print(f"[{n:06d}] skip {step}: {e}", flush=True)
             continue
         if ok and filter_chain_vs_anchors(gc, job):
             print(f"[{n:06d}] OK via {step}", flush=True)
@@ -1008,12 +1298,12 @@ def main():
         help="find block gaps on chain t (query; default) or q (ref; when NP+NCP is query)",
     )
     p.add_argument("--stitch-map", default=None)
-    p.add_argument("--min-gap", type=int, default=10000)
-    p.add_argument("--flank", type=int, default=20000)
+    p.add_argument("--min-gap", type=int, default=2000)
+    p.add_argument("--flank", type=int, default=50000)
     p.add_argument(
         "--max-win",
         type=int,
-        default=500000,
+        default=200000,
         help="split long gaps into this many bp",
     )
     p.add_argument("--threads", type=int, default=4, help="parallel gap workers")
@@ -1022,6 +1312,16 @@ def main():
         type=int,
         default=1,
         help="minimap2 threads per gap job",
+    )
+    p.add_argument(
+        "--mm2-preset",
+        default="asm20",
+        help="minimap2 -x preset for mm2_sens / mm2_f0 (default asm20)",
+    )
+    p.add_argument(
+        "--force-bed",
+        default=None,
+        help="BED (chrom start end) on gap-axis; force-rescue these windows even if < min-gap",
     )
     p.add_argument("--resume", action="store_true")
     p.add_argument(
@@ -1077,6 +1377,18 @@ def main():
         query_sizes,
         gap_axis=a.gap_axis,
     )
+    if a.force_bed:
+        forced = jobs_from_force_bed(
+            a.force_bed,
+            chains,
+            a.flank,
+            a.max_win,
+            target_sizes,
+            query_sizes,
+            gap_axis=a.gap_axis,
+        )
+        print(f"force-bed {a.force_bed}: +{len(forced)} windows", flush=True)
+        jobs = _dedupe_jobs(jobs + forced)
     n_skip_anchor = sum(1 for j in jobs if j.klass == "no_anchor")
     runnable = [j for j in jobs if j.klass != "no_anchor"]
     from collections import Counter
@@ -1086,11 +1398,12 @@ def main():
         f"gap windows (block holes on {axis_label}): {len(jobs)} runnable={len(runnable)} "
         f"(no_anchor={n_skip_anchor}); klass={dict(Counter(j.klass for j in runnable))}; "
         f"max_win={a.max_win}; workers={a.threads}; mm2_per_job={a.mm2_threads}; "
-        f"min_gap={a.min_gap}; gap_axis={a.gap_axis}; resume={a.resume}",
+        f"min_gap={a.min_gap}; mm2_preset={a.mm2_preset}; gap_axis={a.gap_axis}; "
+        f"resume={a.resume}",
         flush=True,
     )
     print(
-        "cascade: [mm2_sens?] → mm2 -f 0 → nucmer → lastz(soft, skip if t*q too large)",
+        "cascade: mm2_sens → mm2 -f 0 → nucmer → lastz(soft, skip if t*q too large)",
         flush=True,
     )
 
