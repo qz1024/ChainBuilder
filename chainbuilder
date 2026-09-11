@@ -51,6 +51,11 @@ GAP_AXIS_CLI="" # optional --gap-axis override
 RESUME=1
 SKIP_RESCUE=0
 MM2_LOWMEM=1  # fragment long single contigs → many parallel minimap2 jobs
+# nf-LO faSplit chunking (used when --mm2-lowmem; defaults = prior hardcoded 10M/100k)
+TGT_SIZE=10000000
+TGT_OVLP=100000
+SRC_SIZE=10000000
+SRC_OVLP=100000
 FORCE_BED=""
 RESCUE_MM2_PRESET=asm20
 RE_CHAIN=""
@@ -58,6 +63,10 @@ RE_T_FA=""      # chain-t FASTA for re-rescue
 RE_Q_FA=""      # chain-q FASTA for re-rescue
 # UCSC chainNet nets on t; coords break at 2^30 (fills clamp to 2^30-1)
 UCSC_T_MAX=1073741823
+# UCSC chainNet default is 2000; raise to drop weak secondary chains (wheat bridge).
+# NP/NCP *child* runs keep UCSC 2000; only the final (or single-ref) merge uses this.
+CHAINNET_MINSCORE=10000
+SPLIT_CHAINNET_MINSCORE=2000
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*" >&2; }
@@ -169,6 +178,11 @@ nf-LO minimap2:
   --mm2-threads / --max-cpus / --max-mem
   --mm2-lowmem / --no-mm2-lowmem
                           fragment long single contigs (default: on)
+  --tgt-size / --tgt-ovlp SIZE
+  --src-size / --src-ovlp SIZE
+                          nf-LO chunk bp (default 10M / 100k overlap)
+  --chunk-size / --chunk-ovlp SIZE
+                          set tgt+src size/overlap together
 
 Rescue cascade (local mm2_sens → mm2 -f0 → nucmer → LASTZ):
   --rescue-threads N      parallel gap jobs (default 8)
@@ -183,6 +197,8 @@ Rescue cascade (local mm2_sens → mm2 -f0 → nucmer → LASTZ):
 
 Other:
   -p / --prefix NAME      (default: <query>_to_<ref>)
+  --chainnet-min-score N  final/single-ref chainNet -minScore (default 10000)
+                          NP/NCP split children always use 2000
   --resume                resume from finished stages (default on)
   --no-resume             redo all stages
   -h
@@ -241,6 +257,12 @@ while [[ $# -gt 0 ]]; do
     --mm2-threads) MM2_THREADS=$2; shift 2 ;;
     --mm2-lowmem) MM2_LOWMEM=1; shift ;;
     --no-mm2-lowmem) MM2_LOWMEM=0; shift ;;
+    --tgt-size) TGT_SIZE=$2; shift 2 ;;
+    --tgt-ovlp) TGT_OVLP=$2; shift 2 ;;
+    --src-size) SRC_SIZE=$2; shift 2 ;;
+    --src-ovlp) SRC_OVLP=$2; shift 2 ;;
+    --chunk-size) TGT_SIZE=$2; SRC_SIZE=$2; shift 2 ;;
+    --chunk-ovlp) TGT_OVLP=$2; SRC_OVLP=$2; shift 2 ;;
     --max-cpus) MAX_CPUS=$2; shift 2 ;;
     --max-mem) MAX_MEM=$(parse_mem "$2"); shift 2 ;;
     --rescue-threads) RESCUE_THREADS=$2; shift 2 ;;
@@ -257,6 +279,7 @@ while [[ $# -gt 0 ]]; do
     --resume) RESUME=1; shift ;;
     --skip-rescue) SKIP_RESCUE=1; shift ;;
     --gap-axis) GAP_AXIS_CLI=$2; shift 2 ;;
+    --chainnet-min-score) CHAINNET_MINSCORE=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown arg: $1 (try --help)" ;;
   esac
@@ -395,6 +418,7 @@ log "tool env: $NFLO_ENV"
 log "prefix: $PREFIX  nf-LO: $NFLO"
 
 NF_CFG=${CB_ROOT}/conf/nflo_conda.config
+# ponytail: bash 4.2 + set -u dies on "${empty[@]}"; expand via ${a[@]+"${a[@]}"}
 RESUME_FLAG=()
 (( RESUME )) && RESUME_FLAG=(-resume)
 
@@ -524,9 +548,9 @@ run_mm2_nflo() {
       (( mm2_t > 8 )) && mm2_t=8
       log "mm2_lowmem: minimap2_threads $MM2_THREADS → $mm2_t (≈$((MAX_CPUS / mm2_t)) parallel chunks)"
     fi
-    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=1 tgtSize=10M mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
+    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=1 tgtSize=$TGT_SIZE tgtOvlp=$TGT_OVLP mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
   else
-    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=0 mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
+    log "nf-LO minimap2 backbone → $out_dir  (mm2_lowmem=0 tgtSize=$TGT_SIZE mm2_threads=$mm2_t max_cpus=$MAX_CPUS; nextflow resume=$((RESUME)))"
   fi
   (
     cd "$run_dir"
@@ -536,18 +560,18 @@ run_mm2_nflo() {
       --aligner minimap2 \
       --distance "$DISTANCE" \
       --custom "$MM2_CUSTOM" \
-      --tgtSize=10000000 \
-      --tgtOvlp=100000 \
-      --srcSize=10000000 \
-      --srcOvlp=100000 \
+      --tgtSize="$TGT_SIZE" \
+      --tgtOvlp="$TGT_OVLP" \
+      --srcSize="$SRC_SIZE" \
+      --srcOvlp="$SRC_OVLP" \
       --minimap2_threads "$mm2_t" \
       --max_cpus "$MAX_CPUS" \
       --max_memory "$MAX_MEM" \
       --igenomes_ignore \
       --outdir "$out_dir" \
       -work-dir "$work_dir" \
-      "${lowmem_arg[@]}" \
-      "${RESUME_FLAG[@]}"
+      ${lowmem_arg[@]+"${lowmem_arg[@]}"} \
+      ${RESUME_FLAG[@]+"${RESUME_FLAG[@]}"}
   )
   chain_ok "$chain" || die "nf-LO mm2 produced no valid chain: $chain"
   mark_done "$done"
@@ -640,7 +664,10 @@ _split_common_args() {
     --mm2-threads "$MM2_THREADS" --max-cpus "$MAX_CPUS" --max-mem "$MAX_MEM" \
     --rescue-threads "$RESCUE_THREADS" --rescue-mm2-threads "$RESCUE_MM2_THREADS" \
     --rescue-mm2-preset "$RESCUE_MM2_PRESET" \
-    --max-win "$MAX_WIN" --min-gap "$MIN_GAP" --refine-flank "$FLANK" --pad "$PAD"
+    --max-win "$MAX_WIN" --min-gap "$MIN_GAP" --refine-flank "$FLANK" --pad "$PAD" \
+    --chainnet-min-score "$SPLIT_CHAINNET_MINSCORE" \
+    --tgt-size "$TGT_SIZE" --tgt-ovlp "$TGT_OVLP" \
+    --src-size "$SRC_SIZE" --src-ovlp "$SRC_OVLP"
   [[ -n "$NEXTFLOW_BIN" ]] && printf '%s\n' --nextflow-bin "$NEXTFLOW_BIN"
   [[ -n "$SAMTOOLS" ]] && printf '%s\n' --samtools "$SAMTOOLS"
   [[ -n "$FORCE_BED" ]] && printf '%s\n' --force-bed "$FORCE_BED"
@@ -682,9 +709,9 @@ with open(src) as fi, open(dst, "w") as fo:
 PY
   mv -f "${combined}.renum" "$combined"
   chainSort "$combined" "$sorted"
-  log "chainPreNet / chainNet / netChainSubset (NP+NCP parallel merge)"
+  log "chainPreNet / chainNet -minScore=${CHAINNET_MINSCORE} / netChainSubset (NP+NCP parallel merge)"
   chainPreNet "$sorted" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$prenet"
-  chainNet "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
+  chainNet -minScore="$CHAINNET_MINSCORE" "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
   netChainSubset "$net" "$prenet" "$final"
   chain_ok "$final" || die "split merge produced no valid chain: $final"
   mark_done "${OUTDIR}/.done.split_np_ncp"
@@ -823,9 +850,9 @@ PY
   chainSort "$combined" "$sorted"
 
   # t = lift-from (CHAIN_T), q = lift-to (CHAIN_Q)
-  log "chainPreNet / chainNet / netChainSubset"
+  log "chainPreNet / chainNet -minScore=${CHAINNET_MINSCORE} / netChainSubset"
   chainPreNet "$sorted" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$prenet"
-  chainNet "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
+  chainNet -minScore="$CHAINNET_MINSCORE" "$prenet" "${OUTDIR}/query.sizes" "${OUTDIR}/target.sizes" "$net" /dev/null
   netChainSubset "$net" "$prenet" "$final"
 
   chain_ok "$final" || die "merge produced no valid chain: $final"

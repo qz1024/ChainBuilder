@@ -1,22 +1,13 @@
-# ChainBuilder conda environment (= nf-LO deps + stitch/cascade extras)
-#   conda env create -f chainbuilder.yml
-#   conda activate chainbuilder
-#   ./chainbuilder run --ref-np ... --ref-ncp ... --query ... -o ...
-#   ./chainbuilder run --query-np ... --query-ncp ... --ref ... -o ...
-# Also needed: a local nf-LO checkout (--nflo), not installed via conda.
-name: chainbuilder3
+name: chainbuilder
 channels:
   - conda-forge
   - bioconda
   - defaults
 dependencies:
-  # --- ChainBuilder extras ---
   - python>=3.9
   - nextflow>=23.04
   - samtools>=1.15
   - mummer4>=4.0
-
-  # --- nf-LO (from nf-LO-main/environment.yml) ---
   - bedtools=2.31.0
   - crossmap=0.6.4
   - graphviz=2.47.3
