@@ -34,7 +34,7 @@ MAX_MEM=280GB
 RESCUE_THREADS=8
 RESCUE_MM2_THREADS=1   # 1 per job so --rescue-threads can saturate cores
 MAX_WIN=200000         # smaller tiles → better fill of hard/NCP internal holes
-MIN_GAP=2000           # 1bp liftover fails inside sub-10kb block gaps
+MIN_GAP=500             # catch sub-kb block holes (was 2000)
 FLANK=50000            # larger anchors for terminal / divergent gaps
 PAD=200
 OUTDIR=""
@@ -189,7 +189,7 @@ Rescue cascade (local mm2_sens → mm2 -f0 → nucmer → LASTZ):
   --rescue-mm2-threads N  mm2 threads per job (default 1; keep 1 for parallel efficiency)
   --rescue-mm2-preset X   preset for mm2_sens step (default asm20)
   --max-win SIZE          split long gaps into this bp (default 200000)
-  --min-gap SIZE          min block hole to rescue (default 2000)
+  --min-gap SIZE          min block hole to rescue (default 500)
   --refine-flank / --pad
   --force-bed FILE        also rescue these BED intervals (gap-axis)
   --skip-rescue

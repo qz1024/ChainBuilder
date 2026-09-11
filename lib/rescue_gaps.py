@@ -1298,7 +1298,7 @@ def main():
         help="find block gaps on chain t (query; default) or q (ref; when NP+NCP is query)",
     )
     p.add_argument("--stitch-map", default=None)
-    p.add_argument("--min-gap", type=int, default=2000)
+    p.add_argument("--min-gap", type=int, default=500)
     p.add_argument("--flank", type=int, default=50000)
     p.add_argument(
         "--max-win",

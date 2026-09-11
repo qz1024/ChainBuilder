@@ -16,7 +16,7 @@ re-rescue (existing chain):
 ```
 
 Defaults are tuned for wheat / PanRef **bridge** internal block gaps
-(`min-gap=2000`, `max-win=200000`, `flank=50000`, `asm20`).
+(`min-gap=500`, `max-win=200000`, `flank=50000`, `asm20`, `chainNet -minScore=10000`).
 
 ## Requirements
 
@@ -68,7 +68,8 @@ conda activate chainbuilder
 | `-p` / `--prefix` | `<query>_to_<ref>` | output name prefix |
 | `--mm2-custom` | `-cx asm20 -f 0.02` | passed to nf-LO `--custom` |
 | `--distance` | near | nf-LO distance preset |
-| `--min-gap` | **2000** | min uncovered bp to rescue (was 10000) |
+| `--min-gap` | **500** | min uncovered bp to rescue (was 2000) |
+| `--chainnet-min-score` | **10000** | final/single-ref `chainNet -minScore` (NP/NCP children use 2000) |
 | `--max-win` | **200000** | split long gaps into this many bp |
 | `--rescue-threads` | 8 | parallel gap workers |
 | `--rescue-mm2-threads` | 1 | mm2 threads per job (keep 1 when rescue-threads is large) |
